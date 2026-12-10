@@ -1,0 +1,353 @@
+<!doctype html>
+<html lang="zh-Hant">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="color-scheme" content="light dark" />
+    <link rel="icon" href="data:," />
+    <title>Conductor MVP-0 報告</title>
+    <style>
+      button, [role="button"], select, summary, input:not([type="checkbox"], [type="radio"]) { min-height: 2rem; }
+      body { padding-bottom: max(env(safe-area-inset-bottom, 0px), var(--bottom-padding, 0px)); }
+    </style>
+    <style>
+      :root {
+        --bg: #f4f6f8;
+        --surface: #ffffff;
+        --surface-2: #eceff3;
+        --ink: #141a21;
+        --ink-2: #4a5561;
+        --ink-3: #76828f;
+        --line: #d6dce3;
+        --red: #b3261e;
+        --red-bg: #fbeae8;
+        --amber: #8a5a00;
+        --amber-bg: #fdf1d7;
+        --green: #1c6b3c;
+        --green-bg: #e3f2e8;
+        --grey-bg: #e7ebef;
+        --code-bg: #10151b;
+        --code-ink: #d7e0ea;
+        --accent: #1f5fa8;
+        color-scheme: light dark;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg: #0d1116;
+          --surface: #161c23;
+          --surface-2: #1d242e;
+          --ink: #e8edf2;
+          --ink-2: #a9b5c1;
+          --ink-3: #76828f;
+          --line: #2a333f;
+          --red: #ff8a80;
+          --red-bg: #3a1d1b;
+          --amber: #ffc46b;
+          --amber-bg: #3a2c10;
+          --green: #7fd6a0;
+          --green-bg: #16301f;
+          --grey-bg: #232b34;
+          --code-bg: #0a0e12;
+          --code-ink: #d7e0ea;
+          --accent: #6aa9e8;
+        }
+      }
+      * { box-sizing: border-box; }
+      html { -webkit-text-size-adjust: 100%; }
+      body {
+        margin: 0;
+        background: var(--bg);
+        color: var(--ink);
+        font-family: "PingFang TC", "PingFang SC", "Microsoft JhengHei", "Noto Sans TC", "Segoe UI", system-ui, sans-serif;
+        font-size: 16px;
+        line-height: 1.75;
+      }
+      .mono, code, .num {
+        font-family: "SF Mono", ui-monospace, "Cascadia Mono", Menlo, Consolas, monospace;
+        font-size: 0.92em;
+      }
+      code { background: var(--surface-2); padding: 0.08em 0.38em; border-radius: 4px; word-break: break-all; }
+      .wrap { max-width: 880px; margin: 0 auto; padding: 0 20px 64px; }
+
+      /* ---------- Verdict ---------- */
+      .verdict {
+        margin: 28px 0 0;
+        border: 1px solid var(--red);
+        border-top: 6px solid var(--red);
+        background: var(--surface);
+        border-radius: 10px;
+        padding: 26px 28px 24px;
+      }
+      .verdict .kicker {
+        font-size: 0.82rem; letter-spacing: 0.14em; font-weight: 700;
+        color: var(--red); margin: 0 0 6px;
+      }
+      .verdict h1 {
+        font-size: clamp(1.55rem, 5.4vw, 2.15rem);
+        line-height: 1.3; margin: 0 0 10px; font-weight: 800;
+      }
+      .verdict h1 .fail { color: var(--red); white-space: nowrap; }
+      .verdict p.lede { margin: 0 0 4px; color: var(--ink-2); max-width: 62ch; }
+      .verdict p.lede strong { color: var(--ink); }
+
+      .blockers { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin-top: 18px; }
+      @media (max-width: 680px) { .blockers { grid-template-columns: 1fr; } }
+      .blocker {
+        background: var(--red-bg); border-radius: 8px; padding: 16px 18px 14px;
+      }
+      .blocker h3 { margin: 0 0 6px; font-size: 1rem; line-height: 1.45; }
+      .blocker h3 .bno {
+        display: inline-block; background: var(--red); color: #fff;
+        width: 1.5em; height: 1.5em; line-height: 1.5em; text-align: center;
+        border-radius: 50%; font-size: 0.82rem; margin-right: 0.45em; vertical-align: 0.12em;
+      }
+      .blocker p { margin: 0 0 8px; font-size: 0.94rem; line-height: 1.65; }
+      .blocker p:last-child { margin-bottom: 0; }
+      .blocker .action { font-weight: 700; }
+      blockquote.intercept {
+        margin: 10px 0; padding: 10px 14px;
+        background: var(--code-bg); color: var(--code-ink);
+        border-radius: 6px; font-size: 0.86rem; line-height: 1.6;
+        font-family: "SF Mono", ui-monospace, Menlo, Consolas, monospace;
+        overflow-wrap: anywhere;
+      }
+
+      /* ---------- Sections ---------- */
+      section { margin-top: 44px; }
+      .sec-head { display: flex; align-items: baseline; gap: 12px; border-bottom: 2px solid var(--ink); padding-bottom: 8px; margin-bottom: 18px; }
+      .sec-head .no { font-family: ui-monospace, Menlo, Consolas, monospace; color: var(--ink-3); font-size: 0.9rem; }
+      .sec-head h2 { font-size: 1.35rem; margin: 0; line-height: 1.35; }
+      .sec-head .sub { margin-left: auto; color: var(--ink-3); font-size: 0.85rem; text-align: right; }
+      @media (max-width: 560px) { .sec-head .sub { display: none; } }
+      p { margin: 0 0 12px; }
+      .note { color: var(--ink-2); font-size: 0.94rem; }
+
+      /* ---------- Status table ---------- */
+      .status-list { display: flex; flex-direction: column; gap: 10px; }
+      .row {
+        display: grid; grid-template-columns: 168px 1fr; gap: 6px 18px;
+        background: var(--surface); border: 1px solid var(--line);
+        border-radius: 8px; padding: 14px 18px;
+      }
+      @media (max-width: 560px) { .row { grid-template-columns: 1fr; } }
+      .row .name { font-weight: 700; line-height: 1.5; padding-top: 2px; }
+      .row .name .mono { font-weight: 400; color: var(--ink-3); font-size: 0.8rem; display: block; }
+      .row .detail { color: var(--ink-2); font-size: 0.95rem; line-height: 1.7; }
+      .row .detail strong { color: var(--ink); }
+      .chip {
+        display: inline-block; font-size: 0.78rem; font-weight: 700;
+        padding: 0.12em 0.65em; border-radius: 999px; margin-right: 0.5em;
+        vertical-align: 0.1em; white-space: nowrap;
+      }
+      .chip.ok { background: var(--green-bg); color: var(--green); }
+      .chip.bad { background: var(--red-bg); color: var(--red); }
+      .chip.wait { background: var(--amber-bg); color: var(--amber); }
+      .chip.na { background: var(--grey-bg); color: var(--ink-2); }
+
+      /* ---------- Evidence ---------- */
+      .ev { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 18px 20px 8px; margin-bottom: 12px; }
+      .ev h3 { margin: 0 0 8px; font-size: 1.02rem; line-height: 1.5; }
+      .ev h3 .tag {
+        font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 0.75rem;
+        color: var(--ink-3); font-weight: 400; margin-right: 0.6em;
+      }
+      .ev p { font-size: 0.95rem; color: var(--ink-2); }
+      .ev p strong, .ev li strong { color: var(--ink); }
+      .ev ul { margin: 0 0 12px; padding-left: 1.3em; font-size: 0.95rem; color: var(--ink-2); }
+      .ev li { margin-bottom: 5px; }
+      .errline {
+        background: var(--code-bg); color: var(--code-ink); border-radius: 6px;
+        padding: 12px 16px; margin: 4px 0 14px;
+        font-family: "SF Mono", ui-monospace, Menlo, Consolas, monospace;
+        font-size: 0.86rem; line-height: 1.7; overflow-wrap: anywhere;
+      }
+      .errline .hl { color: #ff9d94; font-weight: 700; }
+      .chain { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 6px 0 14px; font-size: 0.9rem; }
+      .chain .node { background: var(--surface-2); border-radius: 6px; padding: 6px 12px; font-weight: 600; }
+      .chain .arrow { color: var(--ink-3); }
+
+      /* ---------- Decision ---------- */
+      .decision { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 20px 22px 10px; }
+      .decision .big { font-size: 1.08rem; font-weight: 700; line-height: 1.6; margin-bottom: 10px; }
+      .decision p, .decision li { color: var(--ink-2); font-size: 0.95rem; }
+      .decision strong { color: var(--ink); }
+      .decision ul { margin: 0 0 12px; padding-left: 1.3em; }
+      .decision li { margin-bottom: 5px; }
+
+      /* ---------- Next steps ---------- */
+      ol.steps { list-style: none; margin: 0; padding: 0; counter-reset: step; }
+      ol.steps > li {
+        counter-increment: step; position: relative;
+        background: var(--surface); border: 1px solid var(--line); border-radius: 8px;
+        padding: 16px 18px 8px 58px; margin-bottom: 10px;
+      }
+      ol.steps > li::before {
+        content: counter(step);
+        position: absolute; left: 16px; top: 16px;
+        width: 28px; height: 28px; line-height: 28px; text-align: center;
+        border-radius: 50%; background: var(--ink); color: var(--bg);
+        font-weight: 700; font-size: 0.9rem;
+        font-family: ui-monospace, Menlo, Consolas, monospace;
+      }
+      ol.steps h3 { margin: 0 0 4px; font-size: 1rem; line-height: 1.5; }
+      ol.steps p { font-size: 0.94rem; color: var(--ink-2); }
+      ol.steps .who {
+        display: inline-block; font-size: 0.76rem; font-weight: 700;
+        border: 1px solid var(--line); border-radius: 999px; padding: 0.1em 0.7em;
+        color: var(--ink-2); margin-left: 0.4em; vertical-align: 0.12em; white-space: nowrap;
+      }
+      .verify { display: flex; flex-wrap: wrap; gap: 8px; margin: 4px 0 12px; }
+      .verify span { background: var(--surface-2); border-radius: 6px; padding: 5px 12px; font-size: 0.88rem; font-weight: 600; }
+
+      footer { margin-top: 48px; border-top: 1px solid var(--line); padding-top: 14px; color: var(--ink-3); font-size: 0.85rem; line-height: 1.7; }
+    </style>
+  </head>
+  <body>
+    <div class="wrap">
+
+      <!-- 結論先行 -->
+      <div class="verdict">
+        <p class="kicker">結論先行 · MVP-0 VERDICT</p>
+        <h1>MVP-0 <span class="fail">尚未通過</span>，卡在兩個外部條件</h1>
+        <p class="lede">本機該做的都做完了：文件與部署腳本已備齊、MariaDB 已真實啟動並驗證登入。但 <strong>GitHub 寫入被拒</strong> 與 <strong>VM 網路政策擋住資料庫連線</strong> 兩件事都需要使用者先放行，放行後即可重跑驗證。</p>
+
+        <div class="blockers">
+          <div class="blocker">
+            <h3><span class="bno">1</span>GitHub 寫入被拒 403</h3>
+            <p>Muse GitHub App 尚未選取新 repo <code>BartekTao/conductor-multi-group-architecture</code>，因此無法寫入。</p>
+            <p>文件（<code>README</code>、<code>docs/architecture.md</code>、<code>docs/development.md</code>、<code>docs/roadmap.md</code>、<code>deploy/mvp0</code> 腳本）已在本機完成，但<strong>尚未推上 GitHub</strong>；MVP-0 issue 也<strong>尚未建立</strong>。</p>
+            <p class="action">→ 需要使用者在 GitHub App 選取此 repo。</p>
+          </div>
+          <div class="blocker">
+            <h3><span class="bno">2</span>VM 網路政策擋住資料庫連線</h3>
+            <p>Direct network protocols 政策擋住資料庫連線：容器內 Java 連 MariaDB 3306 時收到攔截訊息——</p>
+            <blockquote class="intercept">Database connections is turned off for this assistant... switch databases from Deny to Ask</blockquote>
+            <p class="action">→ 需要使用者到 Muse settings → Permissions → Direct network protocols，把 <code>databases</code> 與 <code>other_tcp</code> 從 Deny 改為 Ask。</p>
+          </div>
+        </div>
+      </div>
+
+      <!-- 狀態 -->
+      <section>
+        <div class="sec-head">
+          <span class="no">01</span><h2>目前狀態</h2>
+          <span class="sub">逐項實測結果</span>
+        </div>
+        <div class="status-list">
+          <div class="row">
+            <div class="name">GitHub repo<span class="mono">BartekTao/conductor-multi-group-architecture</span></div>
+            <div class="detail"><span class="chip ok">已建立</span>public repo、預設分支 <code>main</code>，初始 README commit 為 <code>6d8a911</code>。本機文件尚未推送（見結論 1）。</div>
+          </div>
+          <div class="row">
+            <div class="name">MariaDB<span class="mono">10.11.20</span></div>
+            <div class="detail"><span class="chip ok">啟動成功</span>真實啟動成功；database <code>conductor_group_a</code> 已建立，同名帳號可登入。</div>
+          </div>
+          <div class="row">
+            <div class="name">Conductor<span class="mono">conductoross/conductor:3.22.0</span></div>
+            <div class="detail"><span class="chip bad">連 DB 失敗</span>Spring Boot 已啟動，但 Flyway 連資料庫階段失敗，未進入可用狀態。根因見「測試證據」。</div>
+          </div>
+          <div class="row">
+            <div class="name">Elasticsearch<span class="mono">docker.elastic.co</span></div>
+            <div class="detail"><span class="chip na">未驗證</span>映像拉取時 TLS handshake timeout，且核准逾時未重試，因此<strong>未啟動驗證</strong>，search 功能未驗證。</div>
+          </div>
+          <div class="row">
+            <div class="name">Workflow 閉環<span class="mono">smoke-test.sh</span></div>
+            <div class="detail"><span class="chip wait">待放行</span>閉環未完成；<code>smoke-test.sh</code> 已寫好，待網路政策放行後執行。</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 架構決策 -->
+      <section>
+        <div class="sec-head">
+          <span class="no">02</span><h2>架構決策</h2>
+          <span class="sub">已定案並同步文件</span>
+        </div>
+        <div class="decision">
+          <p class="big">多組 Conductor 共用同一個 MariaDB instance，每組使用獨立 database 區隔（<code>conductor_group_a</code> / <code>conductor_group_b</code>）。</p>
+          <ul>
+            <li><strong>已接受的取捨：</strong>共用 instance 帶來資源競爭與共同故障域，這是已知並接受的代價。</li>
+            <li><strong>隔離手段：</strong>獨立 database、獨立帳號權限、連線池上限與監控。</li>
+            <li><strong>文件與設定已更新</strong>為此模式。</li>
+          </ul>
+        </div>
+      </section>
+
+      <!-- 測試證據 -->
+      <section>
+        <div class="sec-head">
+          <span class="no">03</span><h2>測試證據</h2>
+          <span class="sub">原始碼查證與實際錯誤</span>
+        </div>
+
+        <div class="ev">
+          <h3><span class="tag">E-1</span>MariaDB 能否同時當 queue：原始碼與官方設定互相矛盾</h3>
+          <ul>
+            <li>v3.21.22 原始碼中，<code>MySQLConfiguration</code> 在 <code>conductor.db.type=mysql</code> 時會註冊 <code>MySQLQueueDAO</code>——原始碼層面支援 MySQL queue。</li>
+            <li>但官方 <code>config-mysql.properties</code> 把 queue 設為 <code>redis_standalone</code>，且官方文件說明 MySQL 需搭配獨立 queue。</li>
+            <li>推論：<strong>不設 <code>queue.type</code> 時，MariaDB queue 有機會成立，但尚未實測通過</strong>——這正是放行後要驗證的第一件事。</li>
+          </ul>
+        </div>
+
+        <div class="ev">
+          <h3><span class="tag">E-2</span>映像版本：用 3.22.0，而非指定的 3.21.22</h3>
+          <p>3.21.22 以及 3.21.0–3.21.21 的映像皆為 <strong>manifest unknown、未發布</strong>，無法拉取；<code>conductoross/conductor:3.22.0</code> 是最接近的已發布版本，因此本次測試以它執行。<strong>設定仍以 v3.21.22 原始碼為準。</strong></p>
+        </div>
+
+        <div class="ev">
+          <h3><span class="tag">E-3</span>Conductor 連 DB 失敗的根因：攔截訊息被 JDBC 誤解析</h3>
+          <p>Conductor（Spring Boot）啟動後，Flyway 連資料庫失敗，拋出：</p>
+          <div class="errline">PacketTooBigException: <span class="hl">7,566,701 &gt; 65,535</span></div>
+          <div class="chain">
+            <span class="node">政策攔截訊息（188 bytes）</span><span class="arrow">→</span>
+            <span class="node">被 JDBC 當成 MariaDB 封包解析</span><span class="arrow">→</span>
+            <span class="node">封包長度誤判 7,566,701</span><span class="arrow">→</span>
+            <span class="node">超過上限 65,535 而失敗</span>
+          </div>
+          <p>也就是說，連線不是被資料庫拒絕，而是<strong>網路政策的 188 bytes 攔截訊息被誤當成資料庫回應</strong>。這與結論 2 是同一個外部條件，放行後應可消除。</p>
+        </div>
+      </section>
+
+      <!-- 問題與下一步 -->
+      <section>
+        <div class="sec-head">
+          <span class="no">04</span><h2>問題與下一步</h2>
+          <span class="sub">依序執行</span>
+        </div>
+        <ol class="steps">
+          <li>
+            <h3>把 Direct network protocols 改為 Ask<span class="who">使用者</span></h3>
+            <p>Muse settings → Permissions → Direct network protocols，將 <code>databases</code> 與 <code>other_tcp</code> 從 Deny 改為 Ask，解除資料庫連線攔截。</p>
+          </li>
+          <li>
+            <h3>在 GitHub App 選取 repo<span class="who">使用者</span></h3>
+            <p>讓 Muse GitHub App 選取 <code>BartekTao/conductor-multi-group-architecture</code>，解除 403 後即可推送本機文件並建立 MVP-0 issue。</p>
+          </li>
+          <li>
+            <h3>放行後重跑完整驗證<span class="who">放行後執行</span></h3>
+            <p>重跑 <code>deploy/mvp0/run.sh</code> 與 <code>smoke-test.sh</code>，逐項確認：</p>
+            <div class="verify">
+              <span>Flyway 遷移成功</span>
+              <span>MariaDB queue poll</span>
+              <span>Workflow 狀態 COMPLETED</span>
+              <span>ES search 可查</span>
+            </div>
+          </li>
+          <li>
+            <h3>備案：MariaDB queue 不通就改用 Redis queue<span class="who">條件式</span></h3>
+            <p>若 E-1 的推論不成立（MariaDB queue 實測不通），queue 改用 Redis，DB 仍維持 MariaDB。</p>
+          </li>
+          <li>
+            <h3>版本決策：接受 3.22.0，或從原始碼 build 3.21.22<span class="who">待決策</span></h3>
+            <p>3.21.22 官方映像未發布（見 E-2）。需決定接受最接近的已發布版 3.22.0，或自行從 v3.21.22 原始碼 build 映像。</p>
+          </li>
+        </ol>
+      </section>
+
+      <footer>
+        Conductor 多組架構專案 · MVP-0 階段報告。內容為本輪真實啟動測試與原始碼查證的結果；未通過與未驗證的項目均如實標示，放行後將重跑驗證並更新本報告。
+      </footer>
+
+    </div>
+  </body>
+</html>
