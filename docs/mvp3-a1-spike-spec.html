@@ -1,0 +1,136 @@
+<!DOCTYPE html>
+<html lang="zh-Hant"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MVP-3 A1 Spike：Task Status Event 規格與 Notify 設計（Review）</title>
+<style>
+body{font-family:system-ui,-apple-system,"Noto Sans TC",sans-serif;max-width:960px;margin:32px auto;padding:0 20px;line-height:1.65;color:#1a1a1a}
+h1{font-size:24px}h2{font-size:18px;margin-top:30px;border-bottom:2px solid #eee;padding-bottom:4px}
+table{border-collapse:collapse;width:100%;margin:12px 0;font-size:14px}
+th,td{border:1px solid #ddd;padding:7px 9px;text-align:left;vertical-align:top}th{background:#f6f6f6}
+code{background:#f2f2f2;padding:1px 5px;border-radius:4px;font-size:13px}
+pre{background:#111;color:#eee;padding:14px;border-radius:8px;overflow:auto;font-size:13px}
+.verdict{background:#eef6ee;border-left:4px solid #3a7d44;padding:12px 16px}
+.warn{background:#fff8e6;border-left:4px solid #d9a400;padding:12px 16px}
+.small{color:#666;font-size:13px}
+</style></head><body>
+<h1>MVP-3 A1 Spike：Task Status Event 規格與 Notify 設計</h1>
+<p class="small">狀態：spike 已 real test 驗證、設計待 review（尚未實作 Notify）· 2026-12-11 · 映像 conductoross/conductor:3.22.0（3.21.x 無映像，設定以 v3.21.22 為準）</p>
+
+<h2>1. 結論</h2>
+<div class="verdict"><strong>A1 成立：純設定、不改 Conductor 原始碼，即可收到 task SCHEDULED 事件。</strong>
+兩組 Conductor 真實啟動，各自 POST 到不同 URL 路徑（<code>/group-a/task_status</code>、<code>/group-b/task_status</code>），
+payload 含 taskType、domain、retryCount，足以做 group affinity 喚醒。重跑：<code>bash deploy/a1-spike/real-test.sh</code> → <code>A1_SPIKE_PASS=yes</code>。</div>
+<p>但有三個必須先知道的特性：</p>
+<ul>
+<li><strong>設定陷阱</strong>：只設 <code>task_publisher</code> 會啟動失敗（<code>RestClientManager</code> bean 只在 workflow publisher 設定下定義，3.22.0 實測）。必須同時設 <code>conductor.workflow-status-listener.type=workflow_publisher</code>，副作用是 workflow COMPLETED 也會 POST 到 endpointWorkflow。</li>
+<li><strong>事件不可靠</strong>：receiver 停機期間事件重試 3 次後遺失、恢復後不補送（實測）。Conductor 本身不受影響，workflow 照常完成。所以保底 poll 是正確性底線，不能拿掉。</li>
+<li><strong>retry 的 SCHEDULED 提早發</strong>：task FAILED 後 0.22s 就收到 retry 的 SCHEDULED（retryCount=1），但 retryDelaySeconds=2，任務約 2 秒後才真的可 poll。喚醒後 poll 到空不能直接睡死，要短暫重 poll。</li>
+</ul>
+
+<h2>2. 系統拓撲（spike 實測）</h2>
+<pre>Conductor group-a :8081 ─┐  task_publisher (HTTP POST)
+Conductor group-b :8082 ─┤  /{group}/task_status
+                         ▼
+              Receiver :18090（Go stdlib，記錄 JSONL）
+共用 MariaDB 10.11（conductor_group_a / conductor_group_b 兩 database）
+共用 ES 7.17.11（indexPrefix 隔離）· VM 變體：MariaDB Unix socket、ES 與 receiver 走 IPv6 loopback</pre>
+
+<h2>3. 關鍵介面設計</h2>
+<h3>3.1 Conductor 設定（每組一份，僅 url 路徑不同）</h3>
+<pre>conductor.task-status-listener.type=task_publisher
+# 必要：RestClientManager bean 只在此設定下定義（3.22.0 實測，缺了啟動失敗）
+conductor.workflow-status-listener.type=workflow_publisher
+conductor.status-notifier.notification.url=http://notify:18090/group-a
+conductor.status-notifier.notification.endpointTask=task_status
+conductor.status-notifier.notification.endpointWorkflow=workflow_status
+conductor.status-notifier.notification.subscribedTaskStatuses=SCHEDULED
+# 預設 read timeout 僅 300ms、connect 100ms，建議調大：
+conductor.status-notifier.notification.request-timeout-msread=3000
+conductor.status-notifier.notification.request-time-out-ms-connect=1000</pre>
+<table><tr><th>項目</th><th>實測行為</th></tr>
+<tr><td>URL 組法</td><td><code>{url}/{endpointTask}</code> → <code>/group-a/task_status</code>，groupId 靠路徑區分，可行</td></tr>
+<tr><td>Method / Content-Type</td><td>POST / <code>application/json</code>；User-Agent Apache-HttpClient；無認證 header</td></tr>
+<tr><td>自動事件</td><td>只有 SCHEDULED 是自動推送；IN_PROGRESS/COMPLETED/FAILED 只在經 API 更新時推送（啟動 log 明示，實測三者皆有收到）</td></tr>
+<tr><td>延遲</td><td>scheduledTime → receiver 約 0.5s（單機小負載；publisher 單一 consumer thread 依序送）</td></tr>
+<tr><td>重試</td><td>失敗重試 3 次（request-retry-count 預設 3、間隔 50ms），之後遺失、不補送；receiver 停機不阻塞 Conductor</td></tr>
+<tr><td>順序 / 重複</td><td>樣本 23 事件順序正確、無重複；不保證（重試可能造成重複，Notify 需去重）</td></tr>
+</table>
+
+<h3>3.2 Event payload 規格（實測範例）</h3>
+<pre>POST /group-a/task_status
+{"workflowId":"edbb58c6-…","workflowType":"a1_echo_workflow","correlationId":"corr-hello-a1",
+ "scheduledTime":"2026-12-11T02:21:05.364Z","startTime":"1970-01-01T00:00:00.000Z",
+ "updateTime":"1970-01-01T00:00:00.000Z","endTime":"1970-01-01T00:00:00.000Z",
+ "status":"SCHEDULED","reasonForIncompletion":null,"executionTime":0,"queueWaitTime":0,
+ "taskDefName":"a1_echo_task","taskType":"a1_echo_task","input":"{message=hello-a1}",
+ "output":"{}","taskId":"0287f987-…","externalInputPayloadStoragePath":null,
+ "externalOutputPayloadStoragePath":null,"workflowPriority":0,"domain":null,
+ "workflowTaskType":"SIMPLE","referenceTaskName":"echo_ref","retryCount":0,"taskDescription":null}</pre>
+<table><tr><th>欄位</th><th>型別</th><th>Notify 用途 / 注意</th></tr>
+<tr><td>taskId / workflowId</td><td>string (UUID)</td><td>去重鍵的一部分；不需回查</td></tr>
+<tr><td>taskType / taskDefName</td><td>string</td><td>喚醒配對鍵（SIMPLE task 兩者相同）</td></tr>
+<tr><td>domain</td><td>string | null</td><td>實測 taskToDomain=gpu 時為 "gpu"，否則 null；喚醒配對鍵</td></tr>
+<tr><td>status</td><td>string</td><td>MVP-3 只訂閱 SCHEDULED</td></tr>
+<tr><td>retryCount</td><td>int</td><td>retry 重新 SCHEDULED 時遞增（實測 1）；去重鍵的一部分</td></tr>
+<tr><td>scheduledTime</td><td>string (ISO8601)</td><td>延遲量測；去重鍵的一部分</td></tr>
+<tr><td>workflowType / correlationId / referenceTaskName / workflowTaskType / workflowPriority</td><td>string / int</td><td>觀測用</td></tr>
+<tr><td>input / output</td><td><strong>string</strong>（Java Map 字串化，如 <code>{message=hello-a1}</code>，非 JSON 物件）</td><td><strong>Notify 必須丟棄、不落盤不 log</strong>（可能含敏感資料且體積大）</td></tr>
+<tr><td>startTime/updateTime/endTime</td><td>string</td><td>SCHEDULED 時為 epoch 0，無意義</td></tr>
+<tr><td>executionTime / queueWaitTime / reasonForIncompletion / taskDescription / external*Path</td><td>int / null</td><td>忽略</td></tr>
+</table>
+<p>副作用事件：workflow COMPLETED 會 POST 到 <code>/{group}/workflow_status</code>（含 input/output 字串）。Notify 直接回 200 丟棄即可。</p>
+
+<h3>3.3 MVP-3 設計（待 review，未實作）</h3>
+<pre>Conductor 各組 ──HTTP POST /{groupId}/task_status──▶ Notify ingest（Go）
+  → 驗證路徑 groupId、只取必要欄位、丟棄 input/output
+  → XADD Redis Streams（單一 stream，欄位：groupId,taskType,domain,taskId,retryCount,scheduledTime）
+  → Notify consumer group 讀取、去重、coalesce
+  → gRPC server stream 喚醒 K 個配對 worker（groupId+taskType+domain 相符）
+Worker 醒來 → 向自己那組 Conductor poll 到空為止 → 回到等待（保底 poll 30–60s+jitter）</pre>
+<table><tr><th>設計點</th><th>提案</th><th>理由</th></tr>
+<tr><td>訂閱狀態</td><td>只訂 SCHEDULED</td><td>喚醒只需要它；其他狀態徒增流量與 input/output 暴露</td></tr>
+<tr><td>Redis</td><td>Streams + consumer group，ack 在喚醒派發後</td><td>Notify 多副本 HA、斷線重播；Pub/Sub 會漏</td></tr>
+<tr><td>去重</td><td>鍵 = groupId+taskId+retryCount+scheduledTime，短 TTL 記憶體/Redis set</td><td>publisher 重試可能重複送</td></tr>
+<tr><td>防 thundering herd</td><td>同鍵（group+taskType+domain）100–200ms coalesce 計數，只喚醒 K 個（預設 3，輪流挑）</td><td>喚醒≠指派，搶不到的 worker 白醒成本低但要限量</td></tr>
+<tr><td>retry 提早喚醒</td><td>worker poll 到空後短重 poll（0.5s→1s→2s→5s）再睡</td><td>實測 SCHEDULED 比可 poll 早約 retryDelay</td></tr>
+<tr><td>保底 poll</td><td>30–60s + jitter；gRPC 重連後先 poll 一次</td><td>事件遺失已實測，正確性不能依賴事件</td></tr>
+<tr><td>認證</td><td>MVP：路徑加不可猜 token 段 + 網路隔離；介面預留 mTLS</td><td>publisher 無認證 header 可設</td></tr>
+</table>
+<pre>// proto 草案
+service Notify { rpc Subscribe(SubscribeRequest) returns (stream Wakeup); }
+message SubscribeRequest { string worker_id=1; string group_id=2;
+  repeated string task_types=3; string domain=4; string token=5; }
+message Wakeup { string group_id=1; string task_type=2; string domain=3;
+  int64 event_time_ms=4; int32 coalesced_count=5; } // 另有 heartbeat 訊息保活</pre>
+
+<h2>4. 設計取捨與限制</h2>
+<table><tr><th>決策</th><th>取捨</th></tr>
+<tr><td>A1 內建 publisher（採用）</td><td>零改碼、事件即時；代價：不可靠投遞、payload 含 input/output、必須連帶啟用 workflow publisher、單 consumer thread 吞吐上限未測</td></tr>
+<tr><td>A2 自訂 TaskStatusListener jar</td><td>可控 payload/投遞，但要維護 Java 模組與自訂映像；A1 已成立，暫不需要</td></tr>
+<tr><td>B 外部 watcher 輪詢</td><td>不依賴 publisher，但集中 poll 仍是 poll；保留為 fallback</td></tr>
+</table>
+<div class="warn">已知限制：publisher 內部 in-memory queue 容量與滿載行為未驗證；delay task、rate limit、response timeout requeue、sub-workflow、system task 的 SCHEDULED 事件未驗證；3.21.22 本體未驗證（無映像）；高負載下事件延遲未測。</div>
+
+<h2>5. 測試證據對照</h2>
+<table><tr><th>行為</th><th>證據</th><th>結果</th></tr>
+<tr><td>純設定啟用 publisher</td><td>啟動 log consumer thread；缺 workflow_publisher 時啟動失敗訊息</td><td>通過（含陷阱確認）</td></tr>
+<tr><td>SCHEDULED 送達 + payload</td><td>POST /group-a/task_status，23 事件 JSONL</td><td>通過，延遲約 0.5s</td></tr>
+<tr><td>IN_PROGRESS / COMPLETED / FAILED</td><td>poll/complete/fail 後皆收到</td><td>通過（API 更新觸發）</td></tr>
+<tr><td>retry 重新 SCHEDULED</td><td>FAILED 後 0.22s，retryCount=1</td><td>通過（提早於可 poll）</td></tr>
+<tr><td>domain 欄位</td><td>taskToDomain=gpu → domain="gpu"</td><td>通過</td></tr>
+<tr><td>group 路徑區分</td><td>/group-a/… 與 /group-b/…</td><td>通過</td></tr>
+<tr><td>receiver 停機</td><td>workflow 照常 COMPLETED；恢復後補送 0 筆</td><td>事件遺失、Conductor 不受影響</td></tr>
+<tr><td>delay / rate limit / timeout requeue</td><td>—</td><td>未驗證</td></tr>
+</table>
+
+<h2>6. 待你 review 決策</h2>
+<ol>
+<li>只訂閱 SCHEDULED（丟棄其他狀態與 workflow 事件）是否同意？</li>
+<li>Redis Streams（而非 Pub/Sub）是否同意？</li>
+<li>喚醒 K=3 + 100–200ms coalesce 是否同意？</li>
+<li>保底 poll 30–60s + jitter、重連先 poll 是否同意？</li>
+<li>認證先用路徑 token + 網路隔離，mTLS 後補，是否同意？</li>
+<li>接受 workflow_publisher 連帶啟用的副作用（workflow 事件打進 Notify 後丟棄）？</li>
+</ol>
+<p class="small">驗收矩陣（MVP-3 實作時）：無任務時 poll 趨近保底頻率；建 workflow 後 1s 內喚醒完成；停 Redis/Notify 任務零遺失；group 隔離不誤喚醒；大量 worker 只喚醒 K 個；retry 任務能被喚醒完成。</p>
+</body></html>
