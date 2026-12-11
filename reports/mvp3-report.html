@@ -1,0 +1,161 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MVP-3 工程報告：Redis Streams + Notify gRPC 喚醒</title>
+<style>
+body{font-family:system-ui,-apple-system,"Noto Sans TC",sans-serif;max-width:980px;margin:2rem auto;padding:0 1rem;line-height:1.65;color:#1a1a1a}
+h1{font-size:1.6rem;margin-bottom:.2rem} h2{font-size:1.25rem;margin-top:2.2rem;border-bottom:2px solid #ddd;padding-bottom:.3rem}
+h3{font-size:1.05rem;margin-top:1.6rem}
+.pass{background:#e7f6ec;border:1px solid #2e9e5b;border-radius:8px;padding:1rem}
+.warn{background:#fff7e6;border:1px solid #d9a441;border-radius:8px;padding:.8rem 1rem}
+table{border-collapse:collapse;width:100%;margin:.8rem 0;font-size:.93rem}
+td,th{border:1px solid #ddd;padding:.45rem .6rem;text-align:left;vertical-align:top}
+th{background:#f5f5f5}
+code{background:#f3f3f3;padding:.1rem .3rem;border-radius:4px;word-break:break-all;font-size:.9em}
+pre{background:#16181d;color:#e8e8e8;border-radius:8px;padding:1rem;overflow-x:auto;line-height:1.5;font-size:.88rem}
+pre code{background:none;color:inherit;padding:0}
+.small{color:#555;font-size:.9rem}
+nav{background:#f7f7f7;border:1px solid #e2e2e2;border-radius:8px;padding:.8rem 1rem}
+nav ol{margin:.3rem 0;padding-left:1.4rem}
+</style>
+</head>
+<body>
+<h1>MVP-3 工程報告：Redis Streams + Notify gRPC 喚醒</h1>
+<p class="small">2026-12-11 · real test · 兩組 Conductor + Redis 7.4 + Go Notify/worker · 對應 <a href="https://github.com/BartekTao/conductor-multi-group-architecture/issues/5">issue #5</a>（規格與 A1 spike 見 <a href="https://github.com/BartekTao/conductor-multi-group-architecture/issues/4">issue #4</a>）</p>
+
+<nav><strong>目錄（top-down）</strong>
+<ol>
+<li>結論</li><li>系統拓撲</li><li>關鍵介面設計</li><li>設計取捨與限制</li><li>測試證據對照表</li><li>未解問題與下一步</li>
+</ol></nav>
+
+<h2>1. 結論</h2>
+<div class="pass"><strong>MVP-3 通過。</strong>喚醒鏈路全程真實啟動驗證（<code>bash deploy/mvp3/real-test.sh</code> → <code>MVP3_PASS=yes</code>，容器/程序已清理，腳本可重跑）：
+無任務 10 秒只 poll 1 次（保底 8 秒，測試縮短值）；建 workflow 後 worker 被喚醒、workflow 0.6–1.6 秒內 COMPLETED；
+group/domain 隔離不誤喚醒；7 個訂閱者單一事件只喚醒 3 個；retry 任務經短重 poll 完成；
+停 Notify / 停 Redis 任務靠保底 poll 零遺失、恢復後喚醒恢復；Notify 重啟後 stream pending 未 ack 事件重播派發。
+Go 程式 <code>gofmt</code>/<code>go vet</code>/<code>go build ./...</code> 通過。</div>
+<p>關鍵數字（最終通過那次 run）：idle polls/10s = <strong>1</strong>；WAKE_A 完成 1.09s（event_age 285ms）、WAKE_B 0.73s、WAKE_GPU 0.83s；
+K 測試 matched=7 woken=3、完成 0.59s；retry 完成 1.70s；notify-down 保底完成 3.22s、redis-down 0.29s（保底時點恰好接近，見證據表註）；
+notify-back 0.56s、redis-back 0.32s 且皆有 wakeup。</p>
+
+<h2>2. 系統拓撲</h2>
+<pre><code>Conductor group-a :8081 ─POST /{token}/group-a/task_status─┐
+Conductor group-b :8082 ─POST /{token}/group-b/task_status─┤ task_publisher（純設定）
+                                                            ▼
+                              Notify ingest（Go）[::1]:18090
+                                驗 token 路徑 + group、丟棄 input/output
+                                                            │ XADD
+                                                            ▼
+                              Redis 7.4 Streams :16379
+                                consumer group、去重、150ms coalesce
+                                                            │ gRPC stream :18091
+                                                            ▼
+                              Worker（Go）w-a1 / w-b1 / w-gpu（+ K 測試 w-a2..w-a7）
+                                醒來 poll 自己那組到空；保底 poll（測試 8s，生產 30–60s+jitter）</code></pre>
+<table>
+<tr><th>元件</th><th>版本 / 位址</th><th>隔離方式</th></tr>
+<tr><td>Conductor group-a / group-b</td><td>映像 3.22.0（3.21.x 無映像，設定以 v3.21.22 為準），:8081 / :8082</td><td>共用 MariaDB 10.11 instance、每組獨立 database；ES 7.17.11 每組 <code>indexPrefix</code></td></tr>
+<tr><td>Redis</td><td>7.4-alpine，:16379，AOF</td><td>單一 stream <code>notify:task-scheduled</code></td></tr>
+<tr><td>Notify</td><td>Go（grpc v1.64.0、go-redis v9.5.1），ingest [::1]:18090、gRPC 127.0.0.1:18091</td><td>路徑 token + group 白名單</td></tr>
+<tr><td>Worker 範例</td><td>Go，<code>cmd/worker</code></td><td>只 poll 自己 group（group affinity）</td></tr>
+</table>
+<p class="small">VM 變體同前：MariaDB Unix socket、ES 與 ingest 走 IPv6 loopback、host Java；生產設計用一般 TCP。</p>
+
+<h2>3. 關鍵介面設計</h2>
+<h3>3.1 Conductor 設定（每組一份，僅 url 路徑不同）</h3>
+<pre><code>conductor.task-status-listener.type=task_publisher
+# 必要：RestClientManager bean 只在此設定下定義（3.22.0 實測，缺了啟動失敗）
+conductor.workflow-status-listener.type=workflow_publisher
+conductor.status-notifier.notification.url=http://notify:18090/{token}/group-a
+conductor.status-notifier.notification.endpointTask=task_status
+conductor.status-notifier.notification.endpointWorkflow=workflow_status
+conductor.status-notifier.notification.subscribedTaskStatuses=SCHEDULED
+conductor.status-notifier.notification.request-timeout-msread=3000
+conductor.status-notifier.notification.request-time-out-ms-connect=1000</code></pre>
+<h3>3.2 Notify HTTP ingest</h3>
+<table>
+<tr><th>端點</th><th>用途</th><th>回應 / 錯誤</th></tr>
+<tr><td><code>POST /{token}/{group}/task_status</code></td><td>接收 SCHEDULED 事件，XADD 進 stream</td><td>200；token/group 不符 404；非 SCHEDULED 200 丟棄；Redis 不可用 503（publisher 重試 3 次後遺失，保底 poll 兜底）；payload 壞 400</td></tr>
+<tr><td><code>POST /{token}/{group}/workflow_status</code></td><td>workflow_publisher 副作用事件</td><td>200 丟棄</td></tr>
+<tr><td><code>GET /health</code></td><td>Redis 連通 + 訂閱者數</td><td><code>{"healthy":true,"subscribers":3}</code>；Redis 斷 503</td></tr>
+</table>
+<p>Payload 只取 <code>taskId/taskType/domain/status/retryCount/scheduledTime</code>；
+<code>input/output</code>（Java Map 字串化）不解碼落盤、不 log。Stream 欄位：
+<code>groupId, taskType, domain, taskId, retryCount, scheduledTime</code>，
+<code>MAXLEN ~100000</code> approximate trim，ack 在喚醒派發後。</p>
+<h3>3.3 gRPC（api/notify/v1/notify.proto）</h3>
+<pre><code>service Notify { rpc Subscribe(SubscribeRequest) returns (stream Wakeup); }
+message SubscribeRequest { string worker_id=1; string group_id=2;
+  repeated string task_types=3; string domain=4; string token=5; }
+message Wakeup { Kind kind=1;        // WAKEUP | HEARTBEAT
+  string group_id=2; string task_type=3; string domain=4;
+  int64 event_time_ms=5; int32 coalesced_count=6; }</code></pre>
+<table>
+<tr><th>欄位</th><th>語意</th></tr>
+<tr><td>group_id / task_types / domain</td><td>配對鍵：事件三者全符才喚醒（domain 空只配 domain-less 任務）</td></tr>
+<tr><td>token</td><td>MVP 認證；mTLS 後補，欄位預留</td></tr>
+<tr><td>event_time_ms / coalesced_count</td><td>Conductor scheduledTime；150ms 內合併的事件數</td></tr>
+<tr><td>HEARTBEAT</td><td>每 heartbeatSec（預設 15s）保活</td></tr>
+</table>
+<p class="small">產碼方式記錄於 docs/notify.md（protoc-gen-go v1.34.2、protoc-gen-go-grpc 對齊 grpc v1.64.0，產碼進 repo）。</p>
+<h3>3.4 設定檔 schema（節錄）</h3>
+<pre><code>// notify.json
+{"httpListen":"[::1]:18090","grpcListen":"127.0.0.1:18091","redisAddr":"127.0.0.1:16379",
+ "stream":"notify:task-scheduled","consumerGroup":"notify","consumerName":"notify-1",
+ "token":"…","groups":["group-a","group-b"],"wakeK":3,"coalesceMs":150,"heartbeatSec":5}
+// worker.json
+{"workerId":"w-a1","groupId":"group-a","conductorURL":"http://127.0.0.1:8081",
+ "notifyAddr":"127.0.0.1:18091","token":"…","taskTypes":["mvp3_echo_task"],
+ "domain":"","fallbackPollSec":8}</code></pre>
+<h3>3.5 核心流程與失敗分支</h3>
+<table>
+<tr><th>情境</th><th>行為</th></tr>
+<tr><td>正常喚醒</td><td>SCHEDULED → ingest → XADD → consumer 去重（鍵 groupId+taskId+retryCount+scheduledTime，TTL 5 分鐘）→ 150ms coalesce → 喚醒至多 K=3 個配對 worker（round-robin 輪流）→ ack。Worker drain poll 到空。</td></tr>
+<tr><td>retry 提早喚醒</td><td>事件比可 poll 早約 retryDelay；worker 空 poll 後短重 poll 0.5s→1s→2s→5s 再睡。</td></tr>
+<tr><td>無配對訂閱者</td><td>事件保留重試約 15 秒（worker 重連中），之後 ack 丟棄；worker 重連先 poll 兜底。</td></tr>
+<tr><td>Notify 停機</td><td>publisher 重試 3 次後事件遺失；worker 保底 poll 完成任務；Notify 回來後 worker 重連（退避、成功訂閱後重置）+ 先 poll，喚醒恢復。</td></tr>
+<tr><td>Redis 停機</td><td>ingest 回 503、consumer 重連迴圈；任務靠保底 poll；Redis 回來（AOF）後 stream 續用、喚醒恢復。</td></tr>
+<tr><td>Notify 重啟未 ack</td><td>同 consumer name pending 先重播派發；其他 consumer idle &gt;60s pending 由 XAUTOCLAIM 回收。</td></tr>
+<tr><td>重複事件</td><td>去重鍵命中直接 ack 丟棄。</td></tr>
+</table>
+
+<h2>4. 設計取捨與限制</h2>
+<table>
+<tr><th>決策</th><th>取捨</th></tr>
+<tr><td>A1 內建 publisher（採用）</td><td>零改 Conductor 原始碼；代價：投遞不可靠、payload 含 input/output（丟棄）、必須連帶 workflow_publisher、單 consumer thread 吞吐未測。</td></tr>
+<tr><td>Redis Streams（非 Pub/Sub）</td><td>consumer group 多副本分工、重啟重播、背壓可觀測；喚醒本是提示，端到端仍非可靠傳遞，保底 poll 為正確性底線。</td></tr>
+<tr><td>喚醒 K=3 + coalesce</td><td>防 thundering herd；喚醒≠指派，搶不到的 worker 成本低但限量。</td></tr>
+<tr><td>retry 先短重 poll</td><td>簡單、涵蓋數秒 retryDelay；長 delay（分鐘級指數退避）仍靠保底 poll，Notify 延遲喚醒留待真實需求。</td></tr>
+<tr><td>路徑 token 認證</td><td>publisher 無認證 header 可設；mTLS 後補。</td></tr>
+</table>
+<p><strong>已知限制</strong>：訂閱者註冊表為單程序記憶體，Notify 多副本時事件可能派發到未持有該訂閱者的副本（目前單副本 + Streams 重播，多副本需再設計）；
+去重同為單程序；delay task / rate limit / response timeout requeue 的 SCHEDULED 事件未驗證；
+publisher 高負載延遲與內部 queue 滿載行為未測；實跑映像 3.22.0，3.21.22 本體未驗證。</p>
+
+<h2>5. 測試證據對照表</h2>
+<table>
+<tr><th>#</th><th>情境</th><th>證據（最終 run）</th><th>結果</th></tr>
+<tr><td>1</td><td>無任務不空 poll</td><td><code>IDLE polls_in_10s=1</code>（保底 8s）</td><td>通過</td></tr>
+<tr><td>2</td><td>建 workflow 喚醒完成</td><td>WAKE_A 1.09s、event_age_ms=285；WAKE_B 0.73s</td><td>通過</td></tr>
+<tr><td>3</td><td>group 隔離</td><td>group-a 任務不喚醒 w-b1、反之亦然（log 計數斷言）</td><td>通過</td></tr>
+<tr><td>4</td><td>domain 隔離</td><td>gpu 任務只喚醒 w-gpu，0.83s 完成</td><td>通過</td></tr>
+<tr><td>5</td><td>retry 喚醒</td><td>FAILED → retry SCHEDULED → 空 poll → wake-repoll 執行 retryCount=1 COMPLETED，總 1.70s</td><td>通過</td></tr>
+<tr><td>6</td><td>K=3 防雪崩</td><td><code>matched=7 woken=3</code>，total_wakeups=3，完成 0.59s</td><td>通過</td></tr>
+<tr><td>7</td><td>停 Notify</td><td>保底 poll 3.22s 完成零遺失；重啟後 wakeups=1、0.56s</td><td>通過</td></tr>
+<tr><td>8</td><td>停 Redis</td><td>ingest 503（log 實測三連）；保底完成 0.29s（保底時點接近，前一 run 為 2.41s）；重啟後 wakeups=1、0.32s</td><td>通過</td></tr>
+<tr><td>9</td><td>stream pending 重播</td><td>Notify 停機時 XADD + 以 consumer notify-1 讀取不 ack；重啟後 pending 重播派發，w-a1 收到 wakeup</td><td>通過</td></tr>
+<tr><td>—</td><td>delay/rate-limit/timeout requeue 事件、高負載延遲、Notify 多副本</td><td>—</td><td>未驗證</td></tr>
+</table>
+<p class="small">開發中修正並記錄：poll-first 不應觸發短重 poll 鏈；無訂閱者事件保留重試；worker 重連退避在成功訂閱後重置。三者皆由 real test 失敗暴露後修正重跑通過。</p>
+
+<h2>6. 未解問題與下一步</h2>
+<ul>
+<li>Notify 多副本訂閱者路由（事件派發到持有訂閱者的副本）未設計，MVP-4 穩定性階段處理。</li>
+<li>嚴格 3.21.22 需原始碼 build 驗證（無 3.21.x 映像），決策仍開放。</li>
+<li>既有 notify/shard Go 專案仍未取得存取，未納入對照。</li>
+<li>下一步 MVP-4：單組故障演練、擴組 ramp、drain、容量量測；第一版穩定後補單元測試。</li>
+</ul>
+</body>
+</html>

@@ -1,0 +1,44 @@
+syntax = "proto3";
+
+package notify.v1;
+
+option go_package = "github.com/BartekTao/conductor-multi-group-architecture/internal/notify/notifyv1";
+
+// Notify wakes idle workers when a task becomes SCHEDULED in their
+// Conductor group. A wakeup is a hint, not an assignment: the worker
+// still polls its own group and may find nothing (another worker won,
+// or a retry task is not pollable yet). Workers must keep a low
+// frequency fallback poll; events can be lost upstream.
+service Notify {
+  // Subscribe registers the worker and streams wakeups + heartbeats
+  // until the client disconnects.
+  rpc Subscribe(SubscribeRequest) returns (stream Wakeup);
+}
+
+message SubscribeRequest {
+  string worker_id = 1;
+  // Conductor group this worker polls, e.g. "group-a". Wakeups are
+  // only sent for events from this group (group affinity).
+  string group_id = 2;
+  repeated string task_types = 3;
+  // Conductor poll domain; empty matches only domain-less tasks.
+  string domain = 4;
+  // Shared token (MVP auth). mTLS is planned; field reserved for it.
+  string token = 5;
+}
+
+message Wakeup {
+  enum Kind {
+    KIND_UNSPECIFIED = 0;
+    WAKEUP = 1;
+    HEARTBEAT = 2;
+  }
+  Kind kind = 1;
+  string group_id = 2;
+  string task_type = 3;
+  string domain = 4;
+  // Event time (Conductor scheduledTime) in unix milliseconds.
+  int64 event_time_ms = 5;
+  // Number of SCHEDULED events coalesced into this wakeup.
+  int32 coalesced_count = 6;
+}

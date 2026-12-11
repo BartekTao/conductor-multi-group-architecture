@@ -36,12 +36,14 @@
 
 ## MVP-3：Redis + notify 喚醒
 
-- [ ] task status event 進 Redis
-- [ ] Notify（Go）訂閱 event，gRPC stream 喚醒 worker
-- [ ] worker 保底 poll + 重連先 poll
-- [ ] 防 thundering herd
+- [x] task status event 進 Redis
+- [x] Notify（Go）訂閱 event，gRPC stream 喚醒 worker
+- [x] worker 保底 poll + 重連先 poll
+- [x] 防 thundering herd
 
 **過關條件**：低任務量下空 poll 大幅下降；停 Redis/notify 10 分鐘期間任務零遺失、恢復後正常完成。
+
+**結果（2026-12-11 通過）**：Conductor 純設定 task_publisher（A1，見 #4）→ Notify ingest → Redis Streams → gRPC 喚醒 K=3；idle 10s 只 poll 1 次、喚醒完成 0.6–1.6s、group/domain 隔離、retry 短重 poll、停 Notify/Redis 保底零遺失且恢復喚醒、stream pending 重播。證據見 reports/mvp3-report.html，重跑 `bash deploy/mvp3/real-test.sh`。
 
 ## MVP-4：穩定性與 V1
 

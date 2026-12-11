@@ -52,5 +52,5 @@ Client / 上游系統
 ## 目前狀態
 
 - 架構設計空間已完成（Coordinator + notify 版本）。
-- MVP-0 已通過（MariaDB DB+queue、ES search 全流程）；MVP-1 已通過（兩組 + Go Coordinator round-robin、sticky、idempotency、database 隔離、停組切流），見 reports/mvp1-report.html；MVP-2 已通過（跨組 fan-out 合併：search 全域排序分頁、metadata 去重/漂移 409、未知 id 回填、partial header），見 reports/mvp2-report.html。注意 ES 每組隔離須用 `conductor.elasticsearch.indexPrefix`，官方範例的 `indexName` 在 3.22.0 被忽略。
+- MVP-0 已通過（MariaDB DB+queue、ES search 全流程）；MVP-1 已通過（兩組 + Go Coordinator round-robin、sticky、idempotency、database 隔離、停組切流），見 reports/mvp1-report.html；MVP-2 已通過（跨組 fan-out 合併：search 全域排序分頁、metadata 去重/漂移 409、未知 id 回填、partial header），見 reports/mvp2-report.html；MVP-3 已通過（Redis Streams + Notify gRPC 喚醒：idle 10s 只 poll 1 次、K=3、group/domain 隔離、retry 短重 poll、停 Notify/Redis 保底零遺失、stream pending 重播），見 reports/mvp3-report.html 與 docs/notify.md。注意 ES 每組隔離須用 `conductor.elasticsearch.indexPrefix`，官方範例的 `indexName` 在 3.22.0 被忽略。
 - 既有 notify / shard 兩個 Go 專案尚未納入（待開放讀取後對照合併）。
