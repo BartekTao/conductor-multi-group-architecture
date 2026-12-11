@@ -9,6 +9,8 @@ package worker
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -16,32 +18,47 @@ import (
 	"math/rand"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 
 	notifyv1 "github.com/BartekTao/conductor-multi-group-architecture/internal/notify/notifyv1"
 )
 
 type Config struct {
-	WorkerID     string   `json:"workerId"`
-	GroupID      string   `json:"groupId"`
-	ConductorURL string   `json:"conductorURL"` // own group only, e.g. http://127.0.0.1:8081
-	NotifyAddr   string   `json:"notifyAddr"`   // gRPC, e.g. 127.0.0.1:18091
-	Token        string   `json:"token"`
-	TaskTypes    []string `json:"taskTypes"`
-	Domain       string   `json:"domain"`
+	WorkerID     string `json:"workerId"`
+	GroupID      string `json:"groupId"`
+	ConductorURL string `json:"conductorURL"` // own group only, e.g. http://127.0.0.1:8081
+	NotifyAddr   string `json:"notifyAddr"`   // gRPC, e.g. 127.0.0.1:18091
+	// NotifyAddrs lists Notify replicas in preference order; on
+	// reconnect the worker rotates to the next address, so losing
+	// one replica fails over to another. Overrides NotifyAddr.
+	NotifyAddrs []string `json:"notifyAddrs"`
+	Token       string   `json:"token"`
+	// TLSCAFile: CA bundle verifying the Notify server certificate.
+	// Empty means plaintext gRPC (local dev only). TLSServerName
+	// overrides the verified name (default: host part of the dial
+	// address).
+	TLSCAFile     string   `json:"tlsCAFile"`
+	TLSServerName string   `json:"tlsServerName"`
+	TaskTypes     []string `json:"taskTypes"`
+	Domain        string   `json:"domain"`
 	// FallbackPollSec is the safety-net poll interval (30-60 in
 	// production; tests shorten it). Jitter of +/-25% is added.
 	FallbackPollSec int `json:"fallbackPollSec"`
 }
 
 func (c *Config) Validate() error {
+	if len(c.NotifyAddrs) == 0 && c.NotifyAddr != "" {
+		c.NotifyAddrs = []string{c.NotifyAddr}
+	}
 	if c.WorkerID == "" || c.GroupID == "" || c.ConductorURL == "" ||
-		c.NotifyAddr == "" || len(c.TaskTypes) == 0 {
-		return fmt.Errorf("workerId, groupId, conductorURL, notifyAddr and taskTypes are required")
+		len(c.NotifyAddrs) == 0 || len(c.TaskTypes) == 0 {
+		return fmt.Errorf("workerId, groupId, conductorURL, notifyAddr(s) and taskTypes are required")
 	}
 	c.ConductorURL = strings.TrimRight(c.ConductorURL, "/")
 	if c.FallbackPollSec <= 0 {
@@ -155,13 +172,25 @@ func (w *Worker) execute(ctx context.Context, t *task) {
 		w.cfg.WorkerID, t.TaskID, status, t.RetryCount, resp.StatusCode)
 }
 
+// wakeRepollBackoff is the short re-poll sequence after an empty
+// wake poll (retry tasks are announced before they are pollable).
+var wakeRepollBackoff = []time.Duration{500 * time.Millisecond, time.Second, 2 * time.Second, 5 * time.Second}
+
+// nextReconnectBackoff doubles the Notify reconnect delay, capped.
+func nextReconnectBackoff(d time.Duration) time.Duration {
+	if d < 30*time.Second {
+		return d * 2
+	}
+	return d
+}
+
 // onWake drains the queue; if nothing was pollable yet (retry
 // announced early), re-poll with 0.5s/1s/2s/5s backoff, then sleep.
 func (w *Worker) onWake(ctx context.Context) {
 	if w.pollOnce(ctx, "wake") > 0 {
 		return
 	}
-	for _, d := range []time.Duration{500 * time.Millisecond, time.Second, 2 * time.Second, 5 * time.Second} {
+	for _, d := range wakeRepollBackoff {
 		select {
 		case <-ctx.Done():
 			return
@@ -213,8 +242,13 @@ func (w *Worker) fallbackDelay() time.Duration {
 
 func (w *Worker) subscribeLoop(ctx context.Context, wakeCh chan<- bool) {
 	backoff := time.Second
+	attempt := 0
 	for ctx.Err() == nil {
-		established, err := w.subscribeOnce(ctx, wakeCh)
+		// Rotate replicas per attempt: first try is the preferred
+		// address, reconnects fail over to the next replica.
+		addr := w.cfg.NotifyAddrs[attempt%len(w.cfg.NotifyAddrs)]
+		attempt++
+		established, err := w.subscribeOnce(ctx, addr, wakeCh)
 		if established {
 			backoff = time.Second // healthy stream: reset backoff
 		}
@@ -227,15 +261,35 @@ func (w *Worker) subscribeLoop(ctx context.Context, wakeCh chan<- bool) {
 			return
 		case <-time.After(backoff):
 		}
-		if backoff < 30*time.Second {
-			backoff *= 2
-		}
+		backoff = nextReconnectBackoff(backoff)
 	}
 }
 
-func (w *Worker) subscribeOnce(ctx context.Context, wakeCh chan<- bool) (bool, error) {
-	conn, err := grpc.NewClient(w.cfg.NotifyAddr,
-		grpc.WithTransportCredentials(insecure.NewCredentials()))
+func (w *Worker) transportCredentials() (credentials.TransportCredentials, error) {
+	if w.cfg.TLSCAFile == "" {
+		return insecure.NewCredentials(), nil
+	}
+	pem, err := os.ReadFile(w.cfg.TLSCAFile)
+	if err != nil {
+		return nil, err
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(pem) {
+		return nil, fmt.Errorf("tlsCAFile %s: no certificates parsed", w.cfg.TLSCAFile)
+	}
+	return credentials.NewTLS(&tls.Config{
+		RootCAs:    pool,
+		ServerName: w.cfg.TLSServerName, // empty: derived from dial address
+		MinVersion: tls.VersionTLS12,
+	}), nil
+}
+
+func (w *Worker) subscribeOnce(ctx context.Context, addr string, wakeCh chan<- bool) (bool, error) {
+	creds, err := w.transportCredentials()
+	if err != nil {
+		return false, err
+	}
+	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(creds))
 	if err != nil {
 		return false, err
 	}
@@ -247,17 +301,24 @@ func (w *Worker) subscribeOnce(ctx context.Context, wakeCh chan<- bool) (bool, e
 	if err != nil {
 		return false, err
 	}
-	log.Printf("worker=%s subscribed group=%s tasks=%v domain=%q",
-		w.cfg.WorkerID, w.cfg.GroupID, w.cfg.TaskTypes, w.cfg.Domain)
-	// Poll-first on (re)connect: cover anything missed while away.
-	select {
-	case wakeCh <- false:
-	default:
-	}
+	// The server sends an immediate heartbeat once the subscription
+	// is accepted; only then is the stream established (a bad token
+	// surfaces as an error on the first Recv instead).
+	first := true
 	for {
 		msg, err := stream.Recv()
 		if err != nil {
-			return true, err
+			return !first, err
+		}
+		if first {
+			first = false
+			log.Printf("worker=%s subscribed notify=%s group=%s tasks=%v domain=%q",
+				w.cfg.WorkerID, addr, w.cfg.GroupID, w.cfg.TaskTypes, w.cfg.Domain)
+			// Poll-first on (re)connect: cover anything missed while away.
+			select {
+			case wakeCh <- false:
+			default:
+			}
 		}
 		if msg.Kind == notifyv1.Wakeup_WAKEUP {
 			log.Printf("worker=%s wakeup group=%s task=%s domain=%q coalesced=%d event_age_ms=%d",

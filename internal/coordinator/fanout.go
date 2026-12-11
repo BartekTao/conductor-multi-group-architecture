@@ -38,16 +38,37 @@ type groupResult struct {
 
 func (r groupResult) failed() bool { return r.err != nil || r.status >= 300 }
 
-// fanout issues the same request to every group in parallel, bounded by
-// fanoutTimeoutMs. pathFor builds the per-group path (search rewrites
-// pagination); results come back in config order.
-func (c *Coordinator) fanout(r *http.Request, method string, pathFor func(Group) string, body []byte) []groupResult {
+// fanout issues the same request to every non-disabled group in
+// parallel, bounded by fanoutTimeoutMs (draining groups included:
+// their data still counts). Disabled groups are not queried; they are
+// reported via the returned skipped list so callers can mark the
+// result partial instead of silently incomplete. pathFor builds the
+// per-group path (search rewrites pagination); results come back in
+// config order.
+func (c *Coordinator) fanout(r *http.Request, method string, pathFor func(Group) string, body []byte) (results []groupResult, skippedDisabled []string) {
+	states, err := c.groupStates(r.Context())
+	if err != nil {
+		// Fail closed: without drain states we cannot tell a disabled
+		// group from an active one. Report every group as failed.
+		for _, g := range c.cfg.Groups {
+			results = append(results, groupResult{group: g, err: err})
+		}
+		return results, nil
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), c.fanoutTimeout())
 	defer cancel()
 
-	results := make([]groupResult, len(c.cfg.Groups))
+	var targets []Group
+	for _, g := range c.cfg.Groups {
+		if stateOf(states, g.Name) == GroupDisabled {
+			skippedDisabled = append(skippedDisabled, g.Name)
+			continue
+		}
+		targets = append(targets, g)
+	}
+	results = make([]groupResult, len(targets))
 	var wg sync.WaitGroup
-	for i, g := range c.cfg.Groups {
+	for i, g := range targets {
 		wg.Add(1)
 		go func(i int, g Group) {
 			defer wg.Done()
@@ -56,7 +77,7 @@ func (c *Coordinator) fanout(r *http.Request, method string, pathFor func(Group)
 		}(i, g)
 	}
 	wg.Wait()
-	return results
+	return results, skippedDisabled
 }
 
 // setPartialHeaders marks a response that only covers some groups.
@@ -118,7 +139,7 @@ func (c *Coordinator) handleSearch(w http.ResponseWriter, r *http.Request) {
 	upstream.Set("sort", sortParam(field, descending))
 	path := "/api/workflow/search?" + upstream.Encode()
 
-	results := c.fanout(r, http.MethodGet, func(Group) string { return path }, nil)
+	results, skipped := c.fanout(r, http.MethodGet, func(Group) string { return path }, nil)
 
 	var merged []map[string]any
 	totalHits := 0
@@ -138,10 +159,11 @@ func (c *Coordinator) handleSearch(w http.ResponseWriter, r *http.Request) {
 			merged = append(merged, item)
 		}
 	}
-	if len(failed) == len(results) {
+	if len(results) == 0 || len(failed) == len(results) {
 		writeAllFailed(w, results)
 		return
 	}
+	failed = append(failed, skipped...)
 
 	sort.SliceStable(merged, func(i, j int) bool {
 		a, b := sortValue(merged[i], field), sortValue(merged[j], field)
@@ -176,7 +198,7 @@ func (c *Coordinator) handleSearch(w http.ResponseWriter, r *http.Request) {
 func (c *Coordinator) handleMetadataList(w http.ResponseWriter, r *http.Request) {
 	workflow := strings.HasSuffix(r.URL.Path, "/workflow")
 	path := r.URL.RequestURI()
-	results := c.fanout(r, http.MethodGet, func(Group) string { return path }, nil)
+	results, skipped := c.fanout(r, http.MethodGet, func(Group) string { return path }, nil)
 
 	type entry struct {
 		item      map[string]any
@@ -206,11 +228,11 @@ func (c *Coordinator) handleMetadataList(w http.ResponseWriter, r *http.Request)
 			keys = append(keys, key)
 		}
 	}
-	if len(failed) == len(results) {
+	if len(results) == 0 || len(failed) == len(results) {
 		writeAllFailed(w, results)
 		return
 	}
-	setPartialHeaders(w, failed)
+	setPartialHeaders(w, append(failed, skipped...))
 
 	sort.Strings(keys)
 	var conflicts []map[string]any
@@ -239,12 +261,12 @@ func (c *Coordinator) handleMetadataList(w http.ResponseWriter, r *http.Request)
 // failure with no hit is 502, never a false 404.
 func (c *Coordinator) lookupWorkflow(w http.ResponseWriter, r *http.Request, id string) {
 	path := r.URL.RequestURI()
-	results := c.fanout(r, http.MethodGet, func(Group) string { return path }, nil)
+	results, skipped := c.fanout(r, http.MethodGet, func(Group) string { return path }, nil)
 
 	var failed []string
 	for _, res := range results {
 		if res.status == http.StatusOK && res.err == nil {
-			if err := c.store.Record(id, res.group.Name, ""); err != nil {
+			if err := c.store.RecordRoute(r.Context(), id, res.group.Name); err != nil {
 				log.Printf("ERROR backfill mapping workflow=%s group=%s: %v", id, res.group.Name, err)
 			} else {
 				log.Printf("backfill mapping workflow=%s group=%s", id, res.group.Name)
@@ -262,6 +284,15 @@ func (c *Coordinator) lookupWorkflow(w http.ResponseWriter, r *http.Request, id 
 	}
 	if len(failed) > 0 {
 		writeAllFailed(w, results)
+		return
+	}
+	if len(skipped) > 0 {
+		// Not in any queried group, but a disabled group was not
+		// searched: the workflow may belong to it (spec D4 -> 410).
+		writeJSON(w, http.StatusGone, map[string]any{
+			"error": "workflow not found in active groups; disabled group(s) " +
+				strings.Join(skipped, ",") + " not searched",
+		})
 		return
 	}
 	http.Error(w, "unknown workflowId (not found in any group)", http.StatusNotFound)

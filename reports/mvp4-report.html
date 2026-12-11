@@ -1,0 +1,78 @@
+<!DOCTYPE html><html lang="zh-Hant"><head><meta charset="utf-8"><title>MVP-4 工程報告：穩定性與水平擴展</title><style>body{font-family:system-ui,-apple-system,"Noto Sans TC",sans-serif;max-width:960px;margin:32px auto;padding:0 20px;line-height:1.65;color:#1a1a1a}h1{font-size:24px}h2{font-size:18px;margin-top:30px;border-bottom:2px solid #eee;padding-bottom:4px}table{border-collapse:collapse;width:100%;margin:12px 0;font-size:14px}th,td{border:1px solid #ddd;padding:7px 9px;text-align:left;vertical-align:top}th{background:#f6f6f6}code{background:#f2f2f2;padding:1px 5px;border-radius:4px;font-size:13px}pre{background:#111;color:#eee;padding:14px;border-radius:8px;overflow:auto;font-size:13px}.verdict{background:#eef6ee;border-left:4px solid #3a7d44;padding:12px 16px}.warn{background:#fff8e6;border-left:4px solid #d9a400;padding:12px 16px}.small{color:#666;font-size:13px}</style></head><body>
+<h1>MVP-4 工程報告：穩定性與水平擴展</h1>
+<p class="small">2026-12-11 · 依 docs/mvp4-spec.html 推薦方案 D1–D10 實作 · 實跑 Conductor 3.22.0（3.21.22 本體 smoke 另見 §5）· VM 變體（Podman host network、MariaDB socket、ES IPv6）</p>
+<div class="verdict"><strong>結論：MVP-4 通過（核心驗收全過，保留事項明列 §6）。</strong>Coordinator/Notify 單程序假設已拆除：對照表進共用 MariaDB、雙副本建單 10/10 跨副本 sticky 20/20、同 key 10 併發只建一個、Notify 雙副本喚醒與 failover、drain/擴 group-c 期間 16 建單零失敗、三組 10/10/10、認證/TLS 生效。未驗證事件補測、容量量測、3.21.22 本體 smoke、16 個核心單元測試全過（抓到並修復 2 個真 bug）。重跑：<code>bash deploy/mvp4/real-test.sh</code>（MVP4_CORE_PASS=yes）、<code>bash deploy/mvp4/probe-events.sh</code>（MVP4_PROBE_PASS=yes）、<code>bash deploy/mvp4/smoke-32122.sh</code>（SMOKE32122_PASS=yes）、<code>go test ./...</code>。</div>
+
+<h2>1. 系統拓撲</h2>
+<pre>Client ─► Coordinator ×2（無狀態，X-API-Key；admin key 分離）
+            │ workflow_route / idempotency_key / group_state
+            ▼ MariaDB coordinator database（共用 instance、獨立帳號）
+            ├─► group-a ─┐ 每組獨立 database + ES indexPrefix
+            ├─► group-b ─┤ task_publisher SCHEDULED（路徑 token）
+            └─► group-c ─┘        │
+                                  ▼ Notify ×2（ingest 任一；各自 consumer group 全量消費）
+                                  Redis Streams ─► gRPC stream（token+TLS）─► Worker</pre>
+<table><tr><th>元件</th><th>MVP-3</th><th>MVP-4</th></tr>
+<tr><td>Coordinator</td><td>單程序 JSON 對照</td><td>多副本，MariaDB store（JSON 保留本機模式），counter 隨機偏移</td></tr>
+<tr><td>Notify</td><td>單程序訂閱表</td><td>每副本 own consumer group 消費全部 stream，喚醒 ≤K×副本數</td></tr>
+<tr><td>組管理</td><td>停組靠健康檢查</td><td>group_state active/draining/disabled + 管理 API；擴組二段式</td></tr>
+<tr><td>認證</td><td>路徑 token</td><td>API key/admin 分離、worker token+TLS、ingest 路徑 token 保留</td></tr></table>
+
+<h2>2. 關鍵介面設計</h2>
+<h3>2.1 新增/變更 API</h3>
+<table><tr><th>介面</th><th>認證</th><th>語意</th></tr>
+<tr><td>一般 API（建單/查詢/search/metadata）</td><td>X-API-Key</td><td>無/錯 key 401；key 不轉發上游；/health 免認證（需網路政策）</td></tr>
+<tr><td>GET /admin/groups</td><td>admin key</td><td>列組狀態與健康；API key 打 admin 回 403</td></tr>
+<tr><td>PUT /admin/groups/{name}/state</td><td>admin key</td><td>切 active/draining/disabled；可預註冊新組 draining</td></tr>
+<tr><td>POST /admin/cleanup</td><td>admin key</td><td>立即 TTL 清理，回 routesDeleted/idemDeleted</td></tr>
+<tr><td>PUT /api/metadata/{workflow,taskdefs}</td><td>X-API-Key</td><td>更新 fan-out（發現 POST workflow def 為 create-only，非 upsert）</td></tr></table>
+<h3>2.2 Idempotency 語意</h3>
+<table><tr><th>情境</th><th>行為</th></tr>
+<tr><td>key 選填、digest=sha256(name+body)</td><td>同 key 同 digest 回放原 workflowId；不同 digest 409</td></tr>
+<tr><td>同 key 併發（跨副本）</td><td>GET_LOCK 鎖內查表→建單→同交易寫表，只建一個；鎖逾時 409+Retry-After</td></tr>
+<tr><td>結果不明（timeout/reset/上游5xx）</td><td>寫 unknown quarantine，首次 502+X-Idempotency-State: unknown，重送 409 不自動重打</td></tr>
+<tr><td>明確拒絕（4xx/dial 失敗）</td><td>不隔離，可重試</td></tr>
+<tr><td>TTL</td><td>idem 7 天、route 90 天（可設定）；route 清後 fan-out 回填自癒</td></tr></table>
+<h3>2.3 儲存 schema</h3>
+<pre>workflow_route(workflow_id PK, group_name, created_at, expires_at)
+idempotency_key(idem_key PK, digest, state, workflow_id, group_name, created_at, expires_at)
+group_state(group_name PK, state, updated_at)  -- active|draining|disabled</pre>
+<p>draining：跳過新單，sticky/search/metadata 照常。disabled：不參與 fan-out（partial 標示），其 workflow 查詢 410。Notify：consumer group <code>notify-{replicaId}</code>，新 group 從 $ 起不重播歷史；同 replicaId 重啟 pending 重播保留；worker <code>notifyAddrs</code> 清單重連輪替 failover；TLS cert/key + worker tlsCAFile 驗證，stream 內驗 token。</p>
+
+<h2>3. 設計取捨與限制</h2>
+<table><tr><th>決策</th><th>取捨</th></tr>
+<tr><td>Notify 全量消費（方案 D）</td><td>改動最小、HA 最好；喚醒上限 K×副本數，多喚醒只是空 poll</td></tr>
+<tr><td>counter 各副本隨機偏移</td><td>零協調；近似均勻非精確</td></tr>
+<tr><td>Coordinator HTTP、TLS 交 LB</td><td>spec D7；worker 為 token+TLS 非 mTLS（D8 選項）</td></tr>
+<tr><td>weighted RR 不做</td><td>等容量數據；擴組用 draining→active 二段式</td></tr>
+<tr><td>private notify/shard 不移植</td><td>整合暫緩，語意依 spec 自行實作，private 碼不進公開 repo</td></tr></table>
+
+<h2>4. 測試證據對照表（real test）</h2>
+<table><tr><th>驗收</th><th>證據</th></tr>
+<tr><td>Coordinator 雙副本</td><td>20 建單 10/10、跨副本 sticky 20/20、停一副本 6/6 不中斷</td></tr>
+<tr><td>Idempotency</td><td>同 key 10 併發兩副本同一 id（9 replay）；不同 body 409；unknown（假上游標明）首次 502、重送 409、上游只收 1 次</td></tr>
+<tr><td>Notify 雙副本</td><td>兩 worker 各喚醒 1 次完成 0.34s；停 notify-2 重連 notify-1 喚醒完成 0.64s；跨組 0 誤喚醒</td></tr>
+<tr><td>Drain/擴組</td><td>draining 新單全去 a、查詢照常、disabled 410+partial；擴 c 期間 16 成功 0 失敗、三組 10/10/10、metadata 無 409</td></tr>
+<tr><td>故障</td><td>停 b：search partial、sticky 502 非 404；全停：search/metadata 502、建單 503；重啟恢復</td></tr>
+<tr><td>認證/TLS</td><td>無/錯 key 401、API key 打 admin 403；錯 token Unauthenticated、明文連 TLS 被拒</td></tr>
+<tr><td>TTL</td><td>cleanup 刪 route/idem 各 1，查詢回填、key 可重用</td></tr>
+<tr><td>單元測試</td><td>16 測試全過；抓修 JSON store 自死鎖、Notify K 輪替失效 2 bug</td></tr></table>
+
+<h2>5. 補測、容量、3.21.22</h2>
+<table><tr><th>項目</th><th>結論</th></tr>
+<tr><td>WAIT delay</td><td>到期才發 SCHEDULED，喚醒可靠</td></tr>
+<tr><td>startDelaySeconds</td><td>提前發，payload 無到期時刻；長 delay 靠保底 poll，建議 WAIT 前置</td></tr>
+<tr><td>Rate limit</td><td>排程即發且此堆疊未阻擋 poll，不要依賴整形（根因未深挖）</td></tr>
+<tr><td>Response timeout requeue</td><td>發（retryCount=1），約 timeout+20s 掃描粒度後到</td></tr>
+<tr><td>慢組注入</td><td>proxy 延遲 6s：search 約 3.00s partial，總延遲有界</td></tr>
+<tr><td>Publisher 滿載</td><td><strong>慢 ingest 反壓阻塞該組建單</strong>（p95 30s、6/60 timeout）；ingest 必須快回+LB+監控</td></tr>
+<tr><td>容量（VM 趨勢）</td><td>建單併發32 約 14.5–16.3 req/s p95 約 3s，瓶頸 Conductor/MariaDB；search 3組 p50 約 0.30s；喚醒事件 p50 0.18–0.21s；跨組干擾 p50 0.40→0.77s 零錯誤；Coordinator/Notify RSS 約 15/18MB</td></tr>
+<tr><td>3.21.22 本體</td><td>Maven Central 有官方 boot jar（sha256 相符），最小 smoke 全過：health、SCHEDULED +1.31s、COMPLETED、indexPrefix 隔離相同、Flyway v8。建議以此 jar 重跑 MVP-0/1/3 全鏈對照</td></tr></table>
+
+<h2>6. 未解問題與下一步</h2>
+<ul>
+<li>V1 穩定對照：驗收矩陣核心全過、容量無 P1 瓶頸（publisher 反壓為操作要求）、演練腳本可重跑、文件更新；但 3.21.22 全鏈對照未跑，建議完成後再正式凍結 V1。</li>
+<li>Ingest HA 未驗（publisher 只指 notify-1，生產需 LB）；JSON store 本輪未 real test（單元測試已覆蓋死鎖修復）；背景清理 job 未等滿週期；idem 鎖逾時路徑未注入。</li>
+<li>Rate limit 未生效根因、search 大資料深頁、publisher timeout 建單對帳未深挖。</li>
+<li>下一步建議：3.21.22 boot jar 重跑全鏈 → V1 凍結；之後再決策 private notify/shard 整合（方案 B）與 partition affinity。</li></ul>
+</body></html>

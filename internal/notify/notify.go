@@ -1,18 +1,30 @@
-// Package notify implements the MVP-3 Notify service: it ingests
-// Conductor task-status publisher events over HTTP, buffers them in
-// Redis Streams, and wakes a bounded number of matching workers over
-// a gRPC server stream. Wakeups are hints only; workers keep a
-// fallback poll because the publisher can drop events.
+// Package notify implements the Notify service: it ingests Conductor
+// task-status publisher events over HTTP, buffers them in Redis
+// Streams, and wakes a bounded number of matching workers over a gRPC
+// server stream. Wakeups are hints only; workers keep a fallback poll
+// because the publisher can drop events.
+//
+// MVP-4 multi-replica (spec scheme D): every replica consumes the
+// whole stream through its OWN consumer group (notify-{replicaId})
+// and wakes only its locally connected subscribers. No registry
+// sharing or routing; the cost is a global wakeup bound of
+// K x replicaCount instead of K. A new replica's group starts at the
+// stream tail ("$") so it does not replay history; workers connecting
+// to it poll-first, and the fallback poll covers the gap.
 package notify
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/tls"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log"
 	"net"
 	"net/http"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -21,24 +33,42 @@ import (
 	"github.com/redis/go-redis/v9"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/status"
 
 	notifyv1 "github.com/BartekTao/conductor-multi-group-architecture/internal/notify/notifyv1"
 )
 
 type Config struct {
-	HTTPListen    string   `json:"httpListen"`    // ingest, e.g. "[::1]:18090"
-	GRPCListen    string   `json:"grpcListen"`    // worker stream, e.g. "127.0.0.1:18091"
-	RedisAddr     string   `json:"redisAddr"`     // e.g. "127.0.0.1:16379"
-	Stream        string   `json:"stream"`        // default "notify:task-scheduled"
-	ConsumerGroup string   `json:"consumerGroup"` // default "notify"
-	ConsumerName  string   `json:"consumerName"`  // default hostname
-	Token         string   `json:"token"`         // path token segment + worker token
-	Groups        []string `json:"groups"`        // accepted groupIds
-	WakeK         int      `json:"wakeK"`         // workers woken per coalesced event, default 3
-	CoalesceMs    int      `json:"coalesceMs"`    // default 150
-	HeartbeatSec  int      `json:"heartbeatSec"`  // default 15
-	StreamMaxLen  int64    `json:"streamMaxLen"`  // approximate trim, default 100000
+	HTTPListen string `json:"httpListen"` // ingest, e.g. "[::1]:18090"
+	GRPCListen string `json:"grpcListen"` // worker stream, e.g. "127.0.0.1:18091"
+	RedisAddr  string `json:"redisAddr"`  // e.g. "127.0.0.1:16379"
+	Stream     string `json:"stream"`     // default "notify:task-scheduled"
+	// ReplicaID identifies this replica; its consumer group is
+	// "notify-{replicaId}" so every replica sees every event.
+	// Set it stably per replica in production (e.g. StatefulSet
+	// ordinal): a stable id keeps the same consumer group across
+	// restarts, so unacked pending entries replay. Default:
+	// hostname + random suffix (avoids two replicas on one host
+	// silently sharing a group, at the cost of orphaned groups).
+	ReplicaID string `json:"replicaId"`
+	// ConsumerGroup overrides the derived group name (legacy
+	// single-replica deployments). Replicas must NOT share it.
+	ConsumerGroup string `json:"consumerGroup"`
+	ConsumerName  string `json:"consumerName"` // default replicaId
+	Token         string `json:"token"`        // path token segment + worker token
+	// TLSCertFile/TLSKeyFile enable TLS on the worker gRPC listener
+	// (token still required inside the stream). Ingest HTTP stays
+	// plain: Conductor's publisher cannot do TLS client config
+	// beyond the URL; protect it with the path token + network
+	// policy, or terminate TLS at a proxy in front of ingest.
+	TLSCertFile  string   `json:"tlsCertFile"`
+	TLSKeyFile   string   `json:"tlsKeyFile"`
+	Groups       []string `json:"groups"`       // accepted groupIds
+	WakeK        int      `json:"wakeK"`        // workers woken per coalesced event, default 3
+	CoalesceMs   int      `json:"coalesceMs"`   // default 150
+	HeartbeatSec int      `json:"heartbeatSec"` // default 15
+	StreamMaxLen int64    `json:"streamMaxLen"` // approximate trim, default 100000
 }
 
 func (c *Config) Validate() error {
@@ -51,12 +81,20 @@ func (c *Config) Validate() error {
 	if c.Stream == "" {
 		c.Stream = "notify:task-scheduled"
 	}
+	if c.ReplicaID == "" {
+		host, _ := os.Hostname()
+		var b [3]byte
+		_, _ = rand.Read(b[:])
+		c.ReplicaID = host + "-" + hex.EncodeToString(b[:])
+	}
 	if c.ConsumerGroup == "" {
-		c.ConsumerGroup = "notify"
+		c.ConsumerGroup = "notify-" + c.ReplicaID
 	}
 	if c.ConsumerName == "" {
-		host, _ := os.Hostname()
-		c.ConsumerName = host
+		c.ConsumerName = c.ReplicaID
+	}
+	if (c.TLSCertFile == "") != (c.TLSKeyFile == "") {
+		return fmt.Errorf("tlsCertFile and tlsKeyFile must be set together")
 	}
 	if c.WakeK <= 0 {
 		c.WakeK = 3
@@ -128,6 +166,17 @@ type publisherEvent struct {
 	ScheduledTime string  `json:"scheduledTime"`
 }
 
+// streamValues is the exact field set persisted to Redis Streams.
+// Nothing else from the publisher payload (input/output included)
+// is ever stored.
+func streamValues(ev event) map[string]any {
+	return map[string]any{
+		"groupId": ev.GroupID, "taskType": ev.TaskType, "domain": ev.Domain,
+		"taskId": ev.TaskID, "retryCount": ev.RetryCount,
+		"scheduledTime": ev.ScheduledTime,
+	}
+}
+
 func (s *Server) groupOK(g string) bool {
 	for _, x := range s.cfg.Groups {
 		if x == g {
@@ -155,7 +204,8 @@ func (s *Server) Handler() http.Handler {
 		s.mu.Lock()
 		n := len(s.subs)
 		s.mu.Unlock()
-		fmt.Fprintf(w, `{"healthy":true,"subscribers":%d}`, n)
+		fmt.Fprintf(w, `{"healthy":true,"subscribers":%d,"replicaId":%q,"consumerGroup":%q}`,
+			n, s.cfg.ReplicaID, s.cfg.ConsumerGroup)
 	})
 	return mux
 }
@@ -199,11 +249,11 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 		Stream: s.cfg.Stream,
 		MaxLen: s.cfg.StreamMaxLen,
 		Approx: true,
-		Values: map[string]any{
-			"groupId": group, "taskType": pe.TaskType, "domain": domain,
-			"taskId": pe.TaskID, "retryCount": pe.RetryCount,
-			"scheduledTime": pe.ScheduledTime,
-		},
+		Values: streamValues(event{
+			GroupID: group, TaskType: pe.TaskType, Domain: domain,
+			TaskID: pe.TaskID, RetryCount: pe.RetryCount,
+			ScheduledTime: pe.ScheduledTime,
+		}),
 	}).Err()
 	if err != nil {
 		// Publisher retries a few times; a 503 gives Redis a chance
@@ -226,15 +276,65 @@ type pending struct {
 	nextTry time.Time
 }
 
-// Consume reads the stream via the consumer group, dedups, coalesces
-// per (group, taskType, domain) for CoalesceMs, dispatches wakeups,
-// then acks. Unacked entries from a previous run (same consumer
-// name) are replayed first; stale pending from other consumers is
-// reclaimed periodically so a dead Notify replica does not strand
-// events.
+// coalescer buffers events per (group, taskType, domain) key for one
+// coalesce window so a burst becomes a single dispatch. Extracted
+// from Consume so the buffering/retry decision is unit-testable
+// without Redis.
+type coalescer struct {
+	buffers map[string]*pending
+}
+
+func newCoalescer() *coalescer { return &coalescer{buffers: map[string]*pending{}} }
+
+func (c *coalescer) add(ev event, id string) {
+	p := c.buffers[ev.key()]
+	if p == nil {
+		p = &pending{ev: ev}
+		c.buffers[ev.key()] = p
+	}
+	p.ids = append(p.ids, id)
+	p.n++
+}
+
+// flush dispatches every due buffer and returns the stream ids to
+// ack. A buffer whose dispatch matched nobody is held and retried
+// once a second (workers reconnecting), up to 15 tries, then acked
+// and dropped -- wakeups are hints, poll-first + fallback cover it.
+func (c *coalescer) flush(now time.Time, dispatch func(ev event, count int) int) []string {
+	var ack []string
+	for key, p := range c.buffers {
+		if now.Before(p.nextTry) {
+			continue
+		}
+		if dispatch(p.ev, p.n) == 0 && p.tries < 15 {
+			p.tries++
+			p.nextTry = now.Add(time.Second)
+			continue
+		}
+		ack = append(ack, p.ids...)
+		delete(c.buffers, key)
+	}
+	return ack
+}
+
+// Consume reads the stream via this replica's own consumer group,
+// dedups, coalesces per (group, taskType, domain) for CoalesceMs,
+// dispatches wakeups to local subscribers, then acks.
+//
+// Pending semantics under scheme D: unacked entries of THIS group
+// (previous incarnation of the same replicaId) replay first, exactly
+// as in MVP-3. A dead replica's pending entries are never reclaimed
+// by other replicas -- they do not need to be: every other replica
+// consumed the same events through its own group, and the dead
+// replica's workers reconnect elsewhere and poll-first. A brand-new
+// replicaId creates its group at the stream tail ("$"), so joining
+// replicas do not replay historical wakeups.
 func (s *Server) Consume(ctx context.Context) {
 	for {
-		err := s.redis.XGroupCreateMkStream(ctx, s.cfg.Stream, s.cfg.ConsumerGroup, "0").Err()
+		// "$": only events arriving after this replica joins. For an
+		// existing group this is a no-op (BUSYGROUP) and pending
+		// replay below still applies.
+		err := s.redis.XGroupCreateMkStream(ctx, s.cfg.Stream, s.cfg.ConsumerGroup, "$").Err()
 		if err == nil || strings.Contains(err.Error(), "BUSYGROUP") {
 			break
 		}
@@ -246,25 +346,13 @@ func (s *Server) Consume(ctx context.Context) {
 		}
 	}
 
-	buffers := map[string]*pending{}
+	coal := newCoalescer()
 	flush := func() {
-		for key, p := range buffers {
-			if time.Now().Before(p.nextTry) {
-				continue
+		ids := coal.flush(time.Now(), s.dispatch)
+		if len(ids) > 0 {
+			if err := s.redis.XAck(ctx, s.cfg.Stream, s.cfg.ConsumerGroup, ids...).Err(); err != nil {
+				log.Printf("xack: %v", err)
 			}
-			// No matching subscriber yet (workers reconnecting after
-			// a Notify restart): hold briefly instead of acking the
-			// wakeup away. Workers also poll-first on reconnect, so
-			// after the retry budget the hint can be dropped safely.
-			if s.dispatch(p.ev, p.n) == 0 && p.tries < 15 {
-				p.tries++
-				p.nextTry = time.Now().Add(time.Second)
-				continue
-			}
-			if err := s.redis.XAck(ctx, s.cfg.Stream, s.cfg.ConsumerGroup, p.ids...).Err(); err != nil {
-				log.Printf("xack %s: %v", key, err)
-			}
-			delete(buffers, key)
 		}
 	}
 	ticker := time.NewTicker(time.Duration(s.cfg.CoalesceMs) * time.Millisecond)
@@ -315,13 +403,7 @@ func (s *Server) Consume(ctx context.Context) {
 					s.redis.XAck(ctx, s.cfg.Stream, s.cfg.ConsumerGroup, msg.ID)
 					continue
 				}
-				p := buffers[ev.key()]
-				if p == nil {
-					p = &pending{ev: ev}
-					buffers[ev.key()] = p
-				}
-				p.ids = append(p.ids, msg.ID)
-				p.n++
+				coal.add(ev, msg.ID)
 			}
 		}
 		if empty && readID == "0" {
@@ -331,7 +413,10 @@ func (s *Server) Consume(ctx context.Context) {
 }
 
 func (s *Server) reclaimStale(ctx context.Context) {
-	// Claim entries idle >60s from other (presumed dead) consumers.
+	// Claim entries idle >60s from other consumers in THIS replica's
+	// group (a previous incarnation under a different consumer name).
+	// Cross-replica reclaim is neither possible nor needed: each
+	// replica has its own group over the same stream.
 	start := "0-0"
 	for {
 		msgs, next, err := s.redis.XAutoClaim(ctx, &redis.XAutoClaimArgs{
@@ -412,6 +497,11 @@ func (s *Server) dispatch(ev event, count int) int {
 			matched = append(matched, sub)
 		}
 	}
+	// Deterministic order: map iteration is random, which would make
+	// the round-robin cursor below meaningless.
+	sort.Slice(matched, func(i, j int) bool {
+		return matched[i].req.WorkerId < matched[j].req.WorkerId
+	})
 	start := 0
 	if len(matched) > 0 {
 		start = s.rr[ev.key()] % len(matched)
@@ -466,6 +556,12 @@ func (s *Server) Subscribe(req *notifyv1.SubscribeRequest, stream notifyv1.Notif
 		log.Printf("unsubscribe worker=%s", req.WorkerId)
 	}()
 
+	// Immediate heartbeat confirms the subscription (auth passed,
+	// registered) so workers do not treat a rejected stream as
+	// established.
+	if err := stream.Send(&notifyv1.Wakeup{Kind: notifyv1.Wakeup_HEARTBEAT}); err != nil {
+		return err
+	}
 	heartbeat := time.NewTicker(time.Duration(s.cfg.HeartbeatSec) * time.Second)
 	defer heartbeat.Stop()
 	for {
@@ -490,7 +586,18 @@ func (s *Server) Run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	grpcSrv := grpc.NewServer()
+	var opts []grpc.ServerOption
+	if s.cfg.TLSCertFile != "" {
+		cert, err := tls.LoadX509KeyPair(s.cfg.TLSCertFile, s.cfg.TLSKeyFile)
+		if err != nil {
+			return fmt.Errorf("load tls keypair: %w", err)
+		}
+		opts = append(opts, grpc.Creds(credentials.NewTLS(&tls.Config{
+			Certificates: []tls.Certificate{cert},
+			MinVersion:   tls.VersionTLS12,
+		})))
+	}
+	grpcSrv := grpc.NewServer(opts...)
 	notifyv1.RegisterNotifyServer(grpcSrv, s)
 	go func() {
 		<-ctx.Done()
@@ -509,8 +616,9 @@ func (s *Server) Run(ctx context.Context) error {
 		httpSrv.Close()
 	}()
 	go s.Consume(ctx)
-	log.Printf("notify ingest listening on %s groups=%v wakeK=%d coalesceMs=%d",
-		s.cfg.HTTPListen, s.cfg.Groups, s.cfg.WakeK, s.cfg.CoalesceMs)
+	log.Printf("notify ingest listening on %s replica=%s consumerGroup=%s groups=%v wakeK=%d coalesceMs=%d grpcTLS=%v",
+		s.cfg.HTTPListen, s.cfg.ReplicaID, s.cfg.ConsumerGroup, s.cfg.Groups,
+		s.cfg.WakeK, s.cfg.CoalesceMs, s.cfg.TLSCertFile != "")
 	if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		return err
 	}
