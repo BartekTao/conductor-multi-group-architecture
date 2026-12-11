@@ -1,0 +1,196 @@
+<!DOCTYPE html>
+<html lang="zh-Hant"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MVP-4 Spec：穩定性與水平擴展</title>
+<style>
+body{font-family:system-ui,-apple-system,"Noto Sans TC",sans-serif;max-width:980px;margin:2rem auto;padding:0 1rem;line-height:1.65;color:#1a1a1a}
+h1{font-size:1.6rem;margin-bottom:.2rem}h2{font-size:1.25rem;margin-top:2.2rem;border-bottom:2px solid #ddd;padding-bottom:.3rem}
+h3{font-size:1.05rem;margin-top:1.6rem}
+.verdict{background:#eef6ee;border-left:4px solid #3a7d44;padding:12px 16px}
+.warn{background:#fff8e6;border-left:4px solid #d9a400;padding:12px 16px}
+table{border-collapse:collapse;width:100%;margin:.8rem 0;font-size:.93rem}
+td,th{border:1px solid #ddd;padding:.45rem .6rem;text-align:left;vertical-align:top}
+th{background:#f5f5f5}
+code{background:#f3f3f3;padding:.1rem .3rem;border-radius:4px;font-size:.9em}
+pre{background:#16181d;color:#e8e8e8;border-radius:8px;padding:1rem;overflow-x:auto;line-height:1.5;font-size:.88rem}
+.small{color:#555;font-size:.9rem}
+nav{background:#f7f7f7;border:1px solid #e2e2e2;border-radius:8px;padding:.8rem 1rem}
+nav ol{margin:.3rem 0;padding-left:1.4rem}
+.rec{font-weight:700;color:#2e7d32}
+</style></head><body>
+<h1>MVP-4 Spec：穩定性與水平擴展</h1>
+<p class="small">狀態：設計 spec（待 review，尚未實作）· 2026-12-11 · 前置：MVP-0~3 已通過（Coordinator round-robin/sticky/fan-out、Notify Redis Streams + gRPC K=3 喚醒、保底 poll、retry 短重 poll）· 依據：docs/roadmap.md、docs/coordinator.md、docs/notify.md、reports/mvp3-report.html、docs/mvp3-a1-spike-spec.html</p>
+<nav><strong>目錄</strong><ol>
+<li>結論與範圍</li><li>目標拓撲</li><li>Coordinator 多副本</li><li>Notify 多副本</li>
+<li>故障演練、drain、擴組 ramp</li><li>容量量測</li><li>未驗證事件補測</li>
+<li>認證 / TLS</li><li>V1 穩定定義與單元測試</li><li>Conductor 3.21.22 本體驗證</li>
+<li>驗收矩陣</li><li>待決策清單</li></ol></nav>
+
+<h2>1. 結論與範圍</h2>
+<div class="verdict"><strong>MVP-4 不加新功能，把 MVP-1~3 的單程序假設逐一拆掉，證明故障與擴展情境下系統行為正確，並定義「第一版穩定」。</strong>
+核心四件事：Coordinator 多副本（對照表進共用 MariaDB）、Notify 多副本（訂閱者路由）、單組故障/drain/擴組演練、容量量測。其餘為補測與硬化：未驗證事件、認證/TLS、3.21.22 本體、V1 後補單元測試。</div>
+<p>不做（避免過度設計）：weighted round-robin（等容量數據）、cursor 分頁、Notify 延遲喚醒（長 retryDelay）、跨 region、Conductor 核心修改。既有 notify/shard 專案整合另案分析中，本 spec 不假設其結論；若整合決定採用其元件，對應章節再修訂。</p>
+
+<h2>2. 目標拓撲</h2>
+<pre>Client ──► Coordinator ×N（無狀態，LB 後）
+              │  對照表/idempotency ──► MariaDB coordinator database（共用 instance）
+              ├─► Conductor group-a ─┐
+              ├─► Conductor group-b ─┤ 共用 MariaDB instance（每組獨立 database）
+              └─► Conductor group-c ─┘ ES 每組 indexPrefix
+Conductor 各組 ─POST task_status─► Notify ×M（ingest 任一副本）
+                                      │ XADD / 消費
+                                   Redis Streams
+                                      │ gRPC stream
+                                   Worker（連任一 Notify 副本，group affinity 不變）</pre>
+<table><tr><th>元件</th><th>MVP-3 現況</th><th>MVP-4 目標</th></tr>
+<tr><td>Coordinator</td><td>單程序，JSON 對照表，atomic counter</td><td>多副本無狀態，對照表進 MariaDB</td></tr>
+<tr><td>Notify</td><td>單程序訂閱者註冊表</td><td>多副本，事件必達持有訂閱者的副本</td></tr>
+<tr><td>Conductor 組</td><td>2 組，停組靠健康檢查跳過</td><td>可 drain、可擴組 ramp、故障演練常態化</td></tr>
+<tr><td>認證</td><td>路徑 token / worker token</td><td>API 認證 + TLS，token 汰換路徑明確</td></tr></table>
+
+<h2>3. Coordinator 多副本</h2>
+<h3>3.1 對照表：JSON → 共用 MariaDB</h3>
+<p>在共用 MariaDB instance 開 <code>coordinator</code> database（與各組 database 隔離、獨立帳號、只授權該 database）：</p>
+<pre>CREATE TABLE workflow_route (
+  workflow_id  VARCHAR(64)  PRIMARY KEY,
+  group_name   VARCHAR(64)  NOT NULL,
+  created_at   DATETIME(3)  NOT NULL,
+  expires_at   DATETIME(3)  NULL,          -- 清理用，見 3.4
+  KEY idx_expires (expires_at)
+);
+CREATE TABLE idempotency_key (
+  idem_key     VARCHAR(191) PRIMARY KEY,
+  workflow_id  VARCHAR(64)  NOT NULL,
+  group_name   VARCHAR(64)  NOT NULL,
+  created_at   DATETIME(3)  NOT NULL,
+  expires_at   DATETIME(3)  NOT NULL
+);</pre>
+<ul>
+<li>Sticky 查詢改查表（主鍵查詢，延遲可忽略）；未知 id 維持 MVP-2 fan-out 查找 + 回填（INSERT … ON DUPLICATE KEY UPDATE）。</li>
+<li>建單成功後寫入兩表（同一交易）；寫入失敗語意維持 MVP-1：回 500 並在錯誤訊息帶 workflowId，且因 fan-out 回填存在，查詢仍可自癒。</li>
+<li>JSON 狀態檔保留為本機開發模式（設定切換 store 類型），生產用 MariaDB。</li>
+</ul>
+<h3>3.2 Idempotency 併發 race 修正</h3>
+<p>現況：同 key 併發時兩請求都查不到既有紀錄，可能在兩組各建一個。選項：</p>
+<table><tr><th>方案</th><th>做法</th><th>取捨</th></tr>
+<tr><td class="rec">A. DB advisory lock（建議）</td><td>帶 key 的建單先 <code>GET_LOCK('idem:'+key, timeout)</code>，鎖內查表→建單→寫表→放鎖</td><td>實作最小、語意正確；鎖持有時間含 Conductor 建單延遲，同 key 併發者等待；不同 key 不互斥。鎖逾時回 409 + Retry-After</td></tr>
+<tr><td>B. Claim 列 + lease</td><td>先 INSERT pending 列搶占，建單後 UPDATE workflow_id；併發者 poll 等待或回 409</td><td>不持有連線鎖，但 creator 崩潰留下 pending 需 lease 過期回收，過期後重試仍可能重複建單（exactly-once 本質不可得），狀態機較複雜</td></tr>
+<tr><td>C. 維持現況 + 文件註明</td><td>同 key 併發不保證</td><td>零成本；但多副本後併發機率上升，不建議</td></tr></table>
+<p>注意：無論哪案，「Conductor 已建單但 Coordinator 崩潰未寫表」窗口無法消除，只能靠 fan-out 回填與客戶端以 correlationId 查詢兜底，spec 明確記錄此語意為 at-least-once 建單 + key 去重（非 exactly-once）。</p>
+<h3>3.3 Round-robin counter 分配</h3>
+<table><tr><th>方案</th><th>取捨</th></tr>
+<tr><td class="rec">各副本自有 counter + 隨機起始偏移（建議）</td><td>零協調、零熱點；副本數與組數互質時近似均勻，長期偏差有界。健康檢查快取各副本自有（2s TTL 不變）</td></tr>
+<tr><td>DB 原子 counter（UPDATE … +1 取值）</td><td>全域精確輪詢，但每建單多一次寫入熱點列，吞吐上限被單列鎖住</td></tr>
+<tr><td>區段預留（每副本領 100 號段）</td><td>近似精確且低協調，但複雜度不值得</td></tr></table>
+<h3>3.4 對照過期清理</h3>
+<ul>
+<li><code>workflow_route</code>：建立時 <code>expires_at = created_at + routeTTL</code>（建議預設 90 天，可設定）。清理 job（任一副本以 advisory lock 搶執行權，每小時）分批 DELETE 過期列。過期後查詢走 fan-out 回填（會重建列並刷新 TTL），所以清理不影響正確性，只影響查詢是否多一次 fan-out。</li>
+<li><code>idempotency_key</code>：TTL 建議 7 天（客戶端重試窗口遠小於此）；過期後同 key 視為新請求，文件註明。</li>
+</ul>
+
+<h2>4. Notify 多副本</h2>
+<p>問題：訂閱者註冊表在單程序記憶體，consumer group 只把事件給一個副本；該副本若未持有配對訂閱者，喚醒遺失（現靠保留重試 15s + 保底 poll）。選項：</p>
+<table><tr><th>方案</th><th>做法</th><th>成本 / 重複喚醒 / HA</th></tr>
+<tr><td class="rec">D. 每副本消費全部 stream（建議）</td><td>每副本用自己的 consumer group（如 <code>notify-{replicaId}</code>）讀同一 stream，各自去重/coalesce/配對本機訂閱者</td><td>改動最小：無註冊表共享、無路由。重複喚醒上限 K×副本數（worker 分散連不同副本時）；K=3、副本 2~3 時可接受，poll 本身是搶占語意，多喚醒只是多幾次空 poll。HA 最好：任一副本掛掉，其 worker 重連他副本即可；stream 保留期內新副本可從尾端接續（不重播歷史喚醒，避免喚醒風暴）</td></tr>
+<tr><td>B. 訂閱者註冊 Redis + 定向投遞</td><td>訂閱者註冊表寫 Redis（key=配對鍵，值=副本 id 集合，TTL 心跳續約）；消費事件的副本查表後經 Redis Pub/Sub channel 定向通知持有副本喚醒</td><td>K 精確全域控制；但註冊表一致性、心跳續約、副本崩潰後殭屍註冊、定向訊息遺失都要處理，複雜度最高</td></tr>
+<tr><td>A. Pub/Sub 廣播喚醒</td><td>消費副本把喚醒決定廣播到 Pub/Sub，各副本只喚醒本機配對者</td><td>與 D 效果相近但多一層傳遞與遺失點（Pub/Sub 不保存），不如 D 直接</td></tr>
+<tr><td>C. Consistent hashing 分片訂閱</td><td>依配對鍵 hash 指定副本，worker 必須連到指定副本（LB 需感知或 worker 自行選址）；事件只派給該分片副本</td><td>K 精確、無重複；但副本增減造成訂閱遷移與重連風暴，worker 連線邏輯複雜化</td></tr></table>
+<p><span class="rec">建議 D</span>，並把「全域喚醒數 ≤ K×副本數」寫入語意文件；若容量量測顯示空 poll 成本不可接受，再升級 B。去重維持單副本記憶體（每副本各自去重同一事件，正確）；coalesce 各副本獨立。Ingest 任一副本皆可（XADD 無狀態）。</p>
+<p>附帶決策：stream trim（MAXLEN ~100000）與新副本起始位置（<code>$</code> 只讀新事件）需在 spec 定案，避免新副本上線重播大量歷史喚醒。</p>
+
+<h2>5. 故障演練、drain、擴組 ramp</h2>
+<h3>5.1 單組故障行為規格（演練驗證對象）</h3>
+<table><tr><th>情境</th><th>建單</th><th>Sticky 查詢</th><th>Search / metadata 列表</th><th>喚醒</th></tr>
+<tr><td>group-b 程序掛掉</td><td>健康檢查跳過，全去 group-a</td><td>原組 b 的 workflow 回 502（不誤報 404）</td><td>200 + X-Partial，只回 group-a</td><td>b 的 worker 無新事件；a 照常。b 恢復後 publisher 事件恢復，期間任務靠保底 poll</td></tr>
+<tr><td>group-b 慢（逾時）</td><td>健康檢查逾時視為不健康跳過</td><td>502 + 逾時錯誤</td><td>fanoutTimeoutMs 到期計入 partial</td><td>同上</td></tr>
+<tr><td>全部組掛掉</td><td>503</td><td>502</td><td>502（MVP-2 定義，待真實注入驗證）</td><td>無事件；保底 poll 也無對象，任務不遺失（queue 在 MariaDB）</td></tr>
+<tr><td>MariaDB instance 掛掉</td><td colspan="4">全組同時受影響——共用 instance 的已知取捨（架構決策）。演練只驗證恢復後各組自動接續、對照表完整，不驗證可用性</td></tr>
+<tr><td>Redis 掛掉</td><td colspan="4">建單/查詢不受影響；ingest 503 事件遺失，保底 poll 兜底（MVP-3 已驗證，演練複跑）</td></tr></table>
+<h3>5.2 Drain</h3>
+<ul>
+<li>新增 group 狀態：<code>active | draining | disabled</code>，存 coordinator database 的 <code>group_state</code> 表（多副本一致），Coordinator 管理 API 切換（需認證，見第 8 節）或設定檔 reload（二選一，待決策）。</li>
+<li><code>draining</code>：round-robin 跳過（不接新單）；sticky 查詢、search fan-out、metadata 同步照常；該組 worker 繼續 poll 完成在途任務。</li>
+<li>Drain 完成判準：該組 RUNNING workflow 數 = 0（經 search 查詢）或逾時人工確認；之後可停組維護/下線。對照表列保留，查詢走 fan-out 回填或 502/404 語意需定案（組已下線時其 workflow 查詢回 410 Gone 為候選，待決策）。</li>
+</ul>
+<h3>5.3 擴組 ramp（加 group-c）</h3>
+<ol>
+<li>起 group-c：新 database（Flyway 自動建表）、新 ES indexPrefix、publisher 指向 Notify（路徑 group-c）、worker 連 Notify 訂閱 group-c。</li>
+<li>Metadata 重放：把既有 workflow/taskdef 全量註冊到 group-c（Coordinator 提供 replay 工具或以列表 API 讀出再註冊）；以 metadata 列表 409 漂移偵測驗證三組一致。</li>
+<li>Coordinator 設定加入 group-c，先設 <code>draining</code>（只查詢不接單）驗證 search 合併三組，再切 <code>active</code>。</li>
+<li>流量比例：等權 round-robin 下三組各 1/3；若要漸進 ramp（如先 10%），需要 weighted round-robin——是否納入 MVP-4 待決策（建議：先以 drain/active 二段式上線，weighted 等容量數據）。</li>
+<li>在途 workflow 不受影響（sticky 對照不變）；驗收含擴組期間持續建單零失敗。</li>
+</ol>
+
+<h2>6. 容量量測</h2>
+<p>目的不是跑出漂亮數字，是找到瓶頸順序與安全操作區間。量測在 VM 變體進行，絕對值不代表生產，趨勢與瓶頸歸屬才算數；報告須標明環境。</p>
+<table><tr><th>量測項</th><th>方法</th><th>觀察指標 / 預期瓶頸</th></tr>
+<tr><td>建單吞吐</td><td>固定 workflow 模板，階梯加壓（併發 1→64），經 Coordinator 建單</td><td>req/s、p50/p95/p99 延遲、錯誤率；瓶頸候選：Conductor decider、MariaDB 寫入、對照表寫入</td></tr>
+<tr><td>Search fan-out 延遲 vs 組數</td><td>2 組 vs 3 組，固定資料量與頁深（start+size=100/1000）</td><td>延遲隨組數與 over-fetch 量成長曲線；partial 逾時設定是否合理</td></tr>
+<tr><td>Notify 喚醒延遲分位數</td><td>大量 SCHEDULED 事件（批次建 workflow），量 scheduledTime→worker poll 到任務</td><td>p50/p95/p99；publisher 單 consumer thread 吞吐上限、coalesce 效果、stream 積壓（XLEN/pending）</td></tr>
+<tr><td>Publisher 高負載行為</td><td>事件速率超過 ingest/Redis 處理能力時觀察</td><td>事件遺失率、Conductor 本體延遲是否受影響（publisher queue 滿載行為未驗證，見第 7 節）</td></tr>
+<tr><td>MariaDB 共用 instance 隔離</td><td>一組灌壓、另一組量建單延遲；檢查連線數</td><td>跨組干擾程度；每組獨立 DB 帳號 + 連線池上限（Hikari maximumPoolSize）設定值建議；慢查詢/鎖等待歸屬</td></tr>
+<tr><td>Coordinator/Notify 資源</td><td>壓測期間記錄 CPU/記憶體</td><td>每副本容量與副本數建議</td></tr></table>
+<p>產出：容量報告（HTML）含方法、環境、曲線、瓶頸結論與操作建議（連線池、fanoutTimeoutMs、K、coalesce 窗口是否調整）。SLO 目標值（如喚醒 p95 &lt; 2s）待決策後寫入驗收。</p>
+
+<h2>7. 未驗證事件補測</h2>
+<table><tr><th>項目</th><th>驗證方式</th><th>若不發事件的因應</th></tr>
+<tr><td>Delay task 到期</td><td>workflow 含 delay 後接 SIMPLE task，觀察 SCHEDULED 是否在到期時發（或提前）</td><td>提前發→worker 短重 poll 涵蓋範圍評估；不發→保底 poll，文件註明 delay 任務喚醒不保證</td></tr>
+<tr><td>Rate limit（task rateLimitPerFrequency）</td><td>超限任務排隊後釋放時是否發 SCHEDULED</td><td>同上</td></tr>
+<tr><td>Response timeout requeue</td><td>worker poll 後不回報，timeout 後任務回 queue 是否發 SCHEDULED</td><td>不發→保底 poll 間隔即恢復延遲上限，評估是否縮短</td></tr>
+<tr><td>全部組失敗 502</td><td>真實停掉全部組，search/metadata/未知 id 查詢</td><td>—（驗證既有語意）</td></tr>
+<tr><td>慢組逾時注入</td><td>以 proxy/防火牆延遲一組回應超過 fanoutTimeoutMs</td><td>驗證 partial 標示與總延遲有界</td></tr>
+<tr><td>Publisher queue 滿載</td><td>ingest 故意慢回應 + 大量事件</td><td>確認不阻塞 Conductor 建單路徑；必要時調 publisher 執行緒/佇列設定（若可設定）</td></tr></table>
+
+<h2>8. 認證 / TLS</h2>
+<table><tr><th>介面</th><th>現況</th><th>MVP-4 提案</th></tr>
+<tr><td>Coordinator API（建單/查詢/metadata）</td><td>無認證，轉發 Authorization header</td><td>API key header（<code>X-API-Key</code>，多 key 可輪替）或 OIDC JWT 驗證，二選一待決策；管理 API（drain 切換）需更高權限 key。TLS 由反向代理/LB 終止或 Go 直接 TLS，待決策</td></tr>
+<tr><td>Notify ingest（Conductor→Notify）</td><td>路徑 token</td><td>保留路徑 token（Conductor publisher 無法自訂 header，實測限制）+ 網路隔離（只允許 Conductor 來源）；token 輪替流程文件化。評估 publisher 是否支援 basic auth URL</td></tr>
+<tr><td>Worker gRPC</td><td>token 欄位</td><td>mTLS（worker 憑證 CN/SAN 綁 workerId/group）或 token + TLS server 端驗證；proto token 欄位保留相容。憑證發放方式（自簽 CA / 既有 PKI）待決策</td></tr>
+<tr><td>Coordinator/Notify→MariaDB/Redis</td><td>帳號密碼</td><td>每服務獨立帳號最小權限；Redis AUTH + （評估）TLS</td></tr></table>
+
+<h2>9. V1 穩定定義與單元測試</h2>
+<p>依開發原則「第一版穩定才補單元測試」，先定義穩定：</p>
+<div class="warn"><strong>V1 穩定定義（提案）</strong>：MVP-4 驗收矩陣全數通過 + 容量報告完成且無未解 P1 瓶頸 + 故障演練腳本可重跑 + 部署/操作文件（擴組、drain、token 輪替、清理 job）齊全。達成後凍結介面（Coordinator API、proto、stream 欄位、設定 schema）為 V1，變更需相容性評估。</div>
+<p>單元測試補齊範圍（V1 後、MVP-4 尾段或 V1.1）：</p>
+<ul>
+<li>Coordinator：round-robin 選組（含不健康跳過、draining 跳過）、search 合併排序/切頁/tie-breaker、metadata 去重與漂移判定、idempotency 語意、partial 組裝。</li>
+<li>Notify：去重鍵與 TTL、coalesce、K 挑選輪替、配對鍵（domain 空值語意）、ingest 欄位過濾（input/output 不落盤）。</li>
+<li>Worker 範例：短重 poll 退避序列、保底 poll jitter 範圍。</li>
+<li>不補：Conductor 本體、Redis/MariaDB 行為（real test 已涵蓋）；覆蓋率不設硬指標，以核心決策邏輯為準。</li>
+</ul>
+
+<h2>10. Conductor 3.21.22 本體驗證</h2>
+<p>現況：實跑映像 3.22.0（3.21.x 無公開映像），設定以 v3.21.22 為準；indexPrefix、task_publisher 連帶 workflow_publisher 等行為以 3.22.0 實測。</p>
+<table><tr><th>選項</th><th>取捨</th></tr>
+<tr><td class="rec">納入 MVP-4 做 timebox spike（建議）</td><td>自 v3.21.22 原始碼 build 映像（timebox 半天），跑 MVP-0/1/3 既有 real test 腳本對照。差異若只在設定鍵，文件記錄雙版本設定；build 失敗或差異過大則回報並決策是否升版為正式基準</td></tr>
+<tr><td>正式基準改 3.22.0</td><td>省 build 成本，但偏離原始需求版本，需使用者確認生產環境版本</td></tr>
+<tr><td>延後</td><td>V1 帶著版本未驗證風險出貨，不建議</td></tr></table>
+
+<h2>11. 驗收矩陣（real test）</h2>
+<table><tr><th>#</th><th>情境</th><th>過關證據</th></tr>
+<tr><td>1</td><td>Coordinator 2 副本交替建單/查詢</td><td>分配近似均勻；任一副本可 sticky 查詢他副本建的 workflow；停一副本流量不中斷</td></tr>
+<tr><td>2</td><td>同 Idempotency-Key 併發打兩副本</td><td>只建一個 workflow，兩回應同 workflowId</td></tr>
+<tr><td>3</td><td>對照清理</td><td>過期列被清；清後查詢 fan-out 回填成功</td></tr>
+<tr><td>4</td><td>Notify 2 副本，worker 分散連接</td><td>事件喚醒正確配對 worker（任一副本）；停一副本，worker 重連他副本後喚醒恢復；喚醒總數 ≤ K×副本數</td></tr>
+<tr><td>5</td><td>單組故障演練</td><td>第 5.1 節表格行為逐項實測（含全部組失敗 502、慢組 partial）</td></tr>
+<tr><td>6</td><td>Drain group-b</td><td>drain 後新單全去 group-a；在途 workflow 完成；查詢/search 照常；切回 active 恢復分配</td></tr>
+<tr><td>7</td><td>擴組 group-c ramp</td><td>metadata 三組一致（無 409）；擴組期間持續建單零失敗；切 active 後三組均分；在途 workflow 不受影響</td></tr>
+<tr><td>8</td><td>容量量測</td><td>第 6 節六項量測完成，報告含瓶頸結論與設定建議</td></tr>
+<tr><td>9</td><td>未驗證事件補測</td><td>delay/rate limit/timeout requeue 三項結論明確（發/不發/提前發），因應寫入文件</td></tr>
+<tr><td>10</td><td>認證</td><td>無 key/錯 key 建單被拒；管理 API 權限分離；worker mTLS/token 驗證生效（依決策範圍）</td></tr>
+<tr><td>11</td><td>3.21.22 本體（若納入）</td><td>自建映像跑通 MVP-0/1/3 腳本，或差異清單與決策紀錄</td></tr></table>
+
+<h2>12. 待決策清單</h2>
+<table><tr><th>#</th><th>決策</th><th>建議</th></tr>
+<tr><td>D1</td><td>Idempotency race 方案 A/B/C</td><td>A（advisory lock）</td></tr>
+<tr><td>D2</td><td>對照 TTL：route 90 天 / idem 7 天是否合用</td><td>照建議，可設定</td></tr>
+<tr><td>D3</td><td>Notify 多副本方案 D/B/A/C；接受喚醒 ≤ K×副本數</td><td>D</td></tr>
+<tr><td>D4</td><td>Drain 狀態管理：管理 API（DB）或設定檔 reload；組下線後查詢語意（502/404/410）</td><td>管理 API + DB；下線回 410</td></tr>
+<tr><td>D5</td><td>擴組 ramp 是否需要 weighted round-robin</td><td>先不用，二段式上線</td></tr>
+<tr><td>D6</td><td>容量 SLO 目標（建單吞吐、喚醒 p95 等）</td><td>先量測後定，或給目標值</td></tr>
+<tr><td>D7</td><td>Coordinator 認證：API key 或 OIDC JWT；TLS 終止位置</td><td>API key + LB 終止 TLS</td></tr>
+<tr><td>D8</td><td>Worker gRPC：mTLS 或 token+TLS；憑證來源</td><td>mTLS 自簽 CA 起步</td></tr>
+<tr><td>D9</td><td>V1 穩定定義是否照第 9 節</td><td>照提案</td></tr>
+<tr><td>D10</td><td>3.21.22 本體驗證納入 MVP-4（timebox spike）或改基準 3.22.0</td><td>納入 spike</td></tr></table>
+<p class="small">本 spec 未實作、未經 real test；所有「建議」為待 review 提案。實作順序建議：Coordinator 多副本 → Notify 多副本 → drain/擴組/故障演練 → 補測 → 容量量測 → 認證 → 3.21.22 spike → V1 凍結與單元測試。</p>
+</body></html>
