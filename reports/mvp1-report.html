@@ -3,52 +3,263 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>MVP-1 報告：Coordinator round-robin</title>
+<title>MVP-1 工程報告：Coordinator round-robin</title>
 <style>
-body{font-family:system-ui,-apple-system,"Noto Sans TC",sans-serif;max-width:880px;margin:2rem auto;padding:0 1rem;line-height:1.65;color:#1a1a1a}
-h1{font-size:1.6rem} h2{font-size:1.2rem;margin-top:2rem;border-bottom:2px solid #e5e5e5;padding-bottom:.3rem}
+body{font-family:system-ui,-apple-system,"Noto Sans TC",sans-serif;max-width:980px;margin:2rem auto;padding:0 1rem;line-height:1.65;color:#1a1a1a}
+h1{font-size:1.6rem;margin-bottom:.2rem} h2{font-size:1.25rem;margin-top:2.2rem;border-bottom:2px solid #ddd;padding-bottom:.3rem}
+h3{font-size:1.05rem;margin-top:1.6rem}
 .pass{background:#e7f6ec;border:1px solid #2e9e5b;border-radius:8px;padding:1rem}
-table{border-collapse:collapse;width:100%} td,th{border:1px solid #ddd;padding:.45rem .6rem;text-align:left}
-code{background:#f3f3f3;padding:.1rem .3rem;border-radius:4px;word-break:break-all}
+.warn{background:#fff7e6;border:1px solid #d9a441;border-radius:8px;padding:.8rem 1rem}
+table{border-collapse:collapse;width:100%;margin:.8rem 0;font-size:.93rem}
+td,th{border:1px solid #ddd;padding:.45rem .6rem;text-align:left;vertical-align:top}
+th{background:#f5f5f5}
+code{background:#f3f3f3;padding:.1rem .3rem;border-radius:4px;word-break:break-all;font-size:.9em}
+pre{background:#16181d;color:#e8e8e8;border-radius:8px;padding:1rem;overflow-x:auto;line-height:1.5;font-size:.88rem}
+pre code{background:none;color:inherit;padding:0}
 .small{color:#555;font-size:.9rem}
+nav{background:#f7f7f7;border:1px solid #e2e2e2;border-radius:8px;padding:.8rem 1rem}
+nav ol{margin:.3rem 0;padding-left:1.4rem}
 </style>
 </head>
 <body>
-<h1>MVP-1 報告：Coordinator round-robin</h1>
-<p class="small">2026-12-11 · real test · 兩組 Conductor + Go Coordinator</p>
+<h1>MVP-1 工程報告：Coordinator round-robin</h1>
+<p class="small">2026-12-11 · real test · 兩組 Conductor + Go Coordinator · 對應 <a href="https://github.com/BartekTao/conductor-multi-group-architecture/issues/2">issue #2</a>、commit <code>a353eb6</code>（本報告改版另見 GitHub）</p>
 
-<h2>結論先行</h2>
-<div class="pass"><strong>MVP-1 通過。</strong>兩組 Conductor 共用同一個 MariaDB instance、不同 database（<code>conductor_group_a/b</code>），Go Coordinator round-robin 建單 10 個均勻分配 5/5，sticky 查詢全部命中原組且 COMPLETED，停掉 group-b 後新 workflow 全部改去 group-a。</div>
+<nav><strong>目錄（top-down）</strong>
+<ol>
+<li>結論</li><li>系統拓撲</li><li>關鍵介面設計</li><li>設計取捨與限制</li><li>測試證據對照表</li><li>未解問題與下一步 MVP-2</li>
+</ol></nav>
 
-<h2>狀態</h2>
+<h2>1. 結論</h2>
+<div class="pass"><strong>MVP-1 通過。</strong>Go Coordinator 已實作並以真實服務驗證：兩組 Conductor 共用同一個 MariaDB instance、不同 database（<code>conductor_group_a/b</code>），round-robin 建單 10 個均勻分配 <strong>group-a 5 / group-b 5</strong>，sticky 查詢全部命中原組且 COMPLETED，停掉 group-b 後新 workflow 全部改去 group-a。本報告以實際原始碼（<code>cmd/coordinator/main.go</code>、<code>internal/coordinator/coordinator.go</code>、<code>store.go</code>）為準，未實作的介面明確標示為「未實作／MVP-2」。</div>
+
 <table>
-<tr><th>項目</th><th>結果</th></tr>
-<tr><td>Coordinator（Go）</td><td><code>cmd/coordinator</code> + <code>internal/coordinator</code>；round-robin、健康檢查、metadata fan-out、idempotency key、workflowId→group 對照表（JSON 持久化）</td></tr>
-<tr><td>兩組 Conductor</td><td>group-a :8081 / group-b :8082，Flyway 各套用 8 migrations 到各自 database v8</td></tr>
-<tr><td>MariaDB</td><td>單一 instance 10.11，queue+DB（<code>conductor.queue.type=mysql</code>），每組獨立 database 與帳號</td></tr>
-<tr><td>Elasticsearch</td><td>單一 cluster 7.17.11，每組獨立 index（<code>conductor_group-a/b</code>）</td></tr>
-<tr><td>GitHub</td><td><a href="https://github.com/BartekTao/conductor-multi-group-architecture/issues/2">issue #2</a></td></tr>
+<tr><th>項目</th><th>狀態</th></tr>
+<tr><td>Coordinator</td><td>Go（module <code>github.com/BartekTao/conductor-multi-group-architecture</code>，go 1.23，stdlib only，gofmt/go vet 通過）</td></tr>
+<tr><td>路由能力</td><td>round-robin 建單、sticky 查詢、metadata fan-out、Idempotency-Key 去重、健康檢查</td></tr>
+<tr><td>跨組 search / metadata 列表合併</td><td><strong>未實作</strong>（MVP-2）；程式碼註解亦明示 intentionally absent</td></tr>
+<tr><td>重跑方式</td><td><code>bash deploy/mvp1/real-test.sh</code>（PHASE1_EXIT=0、PHASE2_EXIT=0、MVP1_PASS=yes）；測試容器/程序已清理</td></tr>
 </table>
 
-<h2>測試證據</h2>
+<h2>2. 系統拓撲</h2>
+<pre><code>Client ──HTTP──► Coordinator (Go, 127.0.0.1:18080)
+                    │  ├─ round-robin 選健康組 ──► create workflow
+                    │  ├─ workflowId→group 對照表 ─► sticky 查詢直送原組
+                    │  └─ metadata fan-out ───────► 所有組
+                    ▼
+        ┌───────────────────────┬───────────────────────┐
+        ▼                       ▼
+  Conductor group-a       Conductor group-b
+  127.0.0.1:8081          127.0.0.1:8082
+  DB: conductor_group_a   DB: conductor_group_b   ◄── 同一個 MariaDB 10.11 instance
+  Queue: MariaDB          Queue: MariaDB              (conductor.queue.type=mysql)
+  ES index:               ES index:               ◄── 同一個 ES 7.17.11 cluster
+    conductor_group-a       conductor_group-b
+Worker ──直接 poll 自己那組（不經 Coordinator，group affinity）</code></pre>
+
 <table>
-<tr><th>驗證</th><th>證據</th></tr>
-<tr><td>Round-robin 分配</td><td>連續建 10 個 workflow：<code>{'group-a': 5, 'group-b': 5}</code>，交替落點</td></tr>
-<tr><td>Metadata 同步</td><td>經 Coordinator 註冊 task/workflow definition，兩組皆可執行</td></tr>
-<tr><td>Worker 完成</td><td>每組 worker 直接 poll 自己那組，共完成 10 個 task</td></tr>
-<tr><td>Sticky 查詢</td><td>10 個 workflow 經 Coordinator 查詢全部命中原組（<code>X-Conductor-Group</code> 一致）且 status=COMPLETED</td></tr>
-<tr><td>Idempotency</td><td>重送 <code>Idempotency-Key: mvp1-0</code> 回傳原 workflowId <code>4f06150c-8b29-4e60-9a3f-57a5699766a1</code>，未重複建單</td></tr>
-<tr><td>Database 隔離</td><td><code>conductor_group_a</code> workflow 表 5 筆、<code>conductor_group_b</code> 5 筆；workflow 在另一組查詢回 404</td></tr>
-<tr><td>停組切流</td><td>停掉 group-b 後 Coordinator health 顯示 group-b=false；新建 4 個 workflow 全部落 group-a，完成且 sticky 正確</td></tr>
-<tr><td>重跑方式</td><td><code>bash deploy/mvp1/real-test.sh</code>（EXIT=0、MVP1_PASS=yes）；測試容器/程序已清理</td></tr>
+<tr><th>元件</th><th>位址 / 隔離方式</th><th>備註</th></tr>
+<tr><td>Coordinator</td><td><code>127.0.0.1:18080</code></td><td>單程序；狀態檔 <code>.local/mvp1/coordinator-state.json</code></td></tr>
+<tr><td>Conductor group-a / group-b</td><td><code>:8081</code> / <code>:8082</code></td><td>Flyway 各套用 8 migrations 到各自 database v8</td></tr>
+<tr><td>MariaDB 10.11</td><td>單一 instance，每組獨立 database + 帳號</td><td>DB 與 queue 共用；同 instance 競爭與故障域為已接受取捨</td></tr>
+<tr><td>Elasticsearch 7.17.11</td><td>單一 cluster，每組獨立 index</td><td>cluster green</td></tr>
+<tr><td>Worker</td><td>直接 poll 所屬組的 <code>/api/tasks/poll/{taskType}</code></td><td>不經 Coordinator；MVP-3 notify 喚醒需帶 groupId 維持邊界</td></tr>
 </table>
 
-<h2>問題與下一步</h2>
+<h2>3. 關鍵介面設計</h2>
+
+<h3>3.1 HTTP API 端點總表</h3>
+<p>Coordinator 以 Go 1.22+ <code>http.ServeMux</code> method-pattern 路由；未定義的 path 回 404、method 不符回 405（ServeMux 預設）。所有轉發只帶 <code>Content-Type</code>，其餘 header 與 query string 目前<strong>不轉發</strong>（見 4. 限制）。上游 HTTP client timeout 30 秒。</p>
+<table>
+<tr><th>Method / Path</th><th>用途</th><th>請求</th><th>回應（成功）</th><th>錯誤碼</th></tr>
+<tr>
+<td><code>GET /health</code></td><td>Coordinator 與各組健康狀態</td><td>無 body</td>
+<td>200 <code>{"healthy":true,"groups":{"group-a":true,"group-b":true}}</code></td>
+<td>任一組不健康 → 503，body 同格式、<code>healthy:false</code></td>
+</tr>
+<tr>
+<td><code>POST /api/metadata/taskdefs</code></td><td>task definition fan-out 所有組</td><td>Conductor taskdef JSON（陣列），body 原樣轉發</td>
+<td>200，空 body（全部組 &lt;300 才成功）</td>
+<td>任一組失敗 → 502 <code>{"errors":["group: status=… err=… body=…"]}</code>；讀 body 失敗 → 400</td>
+</tr>
+<tr>
+<td><code>POST /api/metadata/workflow</code></td><td>workflow definition fan-out 所有組</td><td>Conductor workflow def JSON，body 原樣轉發</td>
+<td>200，空 body</td>
+<td>同上 502 / 400</td>
+</tr>
+<tr>
+<td><code>POST /api/workflow/{name}</code></td><td>round-robin 選健康組建單</td><td>workflow input JSON；可選 header <code>Idempotency-Key</code></td>
+<td>200，plain text workflowId；header <code>X-Conductor-Group: &lt;落點組&gt;</code>；replay 時另帶 <code>X-Idempotent-Replay: true</code></td>
+<td>無健康組 → 503；轉發失敗 → 502；上游 ≥300 → 原樣透傳 status+body（帶 X-Conductor-Group）；對照表持久化失敗 → 500（訊息含 workflowId）</td>
+</tr>
+<tr>
+<td><code>GET /api/workflow/{id}</code></td><td>依對照表 sticky 直送原組查詢</td><td>無 body</td>
+<td>透傳上游 status+JSON body；header <code>X-Conductor-Group</code>、<code>Content-Type: application/json</code></td>
+<td>未知 workflowId（無對照）→ 404；對照組不在設定 → 500；轉發失敗 → 502</td>
+</tr>
+</table>
+
+<h3>3.2 Header 語意</h3>
+<table>
+<tr><th>Header</th><th>方向</th><th>語意</th></tr>
+<tr><td><code>Idempotency-Key</code></td><td>Client → Coordinator（建單，可選）</td><td>去重鍵。Coordinator 先查 <code>idemKeys[key]</code>，命中直接回原 workflowId、不再建單。未帶則不去重。鍵目前永不過期、無 TTL。</td></tr>
+<tr><td><code>X-Conductor-Group</code></td><td>Coordinator → Client</td><td>本次請求實際落點組名（建單、replay、sticky 查詢、上游錯誤透傳時皆帶）。客戶端與測試以此驗證分配與 sticky。</td></tr>
+<tr><td><code>X-Idempotent-Replay</code></td><td>Coordinator → Client</td><td>值 <code>true</code> 表示本次為 idempotency replay，未實際建單。</td></tr>
+<tr><td><code>Content-Type</code></td><td>雙向</td><td>轉發時僅保留此 header；查詢回應強制 <code>application/json</code>。</td></tr>
+</table>
+
+<h3>3.3 請求 / 回應範例（real test 實際使用）</h3>
+<pre><code># metadata fan-out（taskdef）
+POST /api/metadata/taskdefs
+Content-Type: application/json
+[{"name":"mvp1_echo_task","retryCount":0,"timeoutSeconds":3600,
+  "responseTimeoutSeconds":60,"inputKeys":["message"],"outputKeys":["result"],
+  "timeoutPolicy":"TIME_OUT_WF","retryLogic":"FIXED","retryDelaySeconds":5}]
+→ 200（空 body，兩組皆註冊成功）
+
+# 建單（round-robin）
+POST /api/workflow/mvp1_echo_workflow
+Idempotency-Key: mvp1-0
+{"message":"mvp1-0"}
+→ 200  X-Conductor-Group: group-a
+  4f06150c-8b29-4e60-9a3f-57a5699766a1
+
+# 同 key 重送（replay，不重複建單）
+POST /api/workflow/mvp1_echo_workflow   Idempotency-Key: mvp1-0
+→ 200  X-Conductor-Group: group-a   X-Idempotent-Replay: true
+  4f06150c-8b29-4e60-9a3f-57a5699766a1
+
+# sticky 查詢
+GET /api/workflow/4f06150c-8b29-4e60-9a3f-57a5699766a1
+→ 200  X-Conductor-Group: group-a
+  {"workflowId":"4f06150c-…","status":"COMPLETED", …}   # 上游 JSON 原樣透傳
+
+# 健康檢查
+GET /health
+→ 200 {"groups":{"group-a":true,"group-b":true},"healthy":true}
+→ 503 {"groups":{"group-a":true,"group-b":false},"healthy":false}  # 任一組不健康</code></pre>
+
+<h3>3.4 設定檔 schema</h3>
+<p>啟動：<code>coordinator -config coordinator.json</code>（<code>-config</code> 預設 <code>coordinator.json</code>）；讀檔、解析或驗證失敗直接 <code>log.Fatalf</code> 結束，不帶病啟動。</p>
+<pre><code>{
+  "listen": "127.0.0.1:18080",
+  "stateFile": ".local/mvp1/coordinator-state.json",
+  "groups": [
+    {"name": "group-a", "baseURL": "http://127.0.0.1:8081"},
+    {"name": "group-b", "baseURL": "http://127.0.0.1:8082"}
+  ]
+}</code></pre>
+<table>
+<tr><th>欄位</th><th>型別</th><th>驗證規則（<code>Config.Validate</code>）</th></tr>
+<tr><td><code>listen</code></td><td>string</td><td>必填，Coordinator 監聽位址</td></tr>
+<tr><td><code>stateFile</code></td><td>string</td><td>必填，對照表 JSON 檔路徑</td></tr>
+<tr><td><code>groups[]</code></td><td>array，至少 1 組</td><td>順序即 round-robin 輪詢順序</td></tr>
+<tr><td><code>groups[].name</code></td><td>string</td><td>必填、不可重複；同時是對照表與 X-Conductor-Group 的組別識別</td></tr>
+<tr><td><code>groups[].baseURL</code></td><td>string</td><td>必填；尾端 <code>/</code> 會被去除；<strong>不含</strong> <code>/api</code>（路徑由轉發時拼接）</td></tr>
+</table>
+
+<h3>3.5 內部 Go 型別與 Store schema</h3>
+<pre><code>type Group  struct { Name string `json:"name"`; BaseURL string `json:"baseURL"` }
+type Config struct { Listen, StateFile string; Groups []Group } // json 欄位見 3.4
+
+type Coordinator struct {
+    cfg    Config
+    store  *Store
+    client *http.Client        // Timeout: 30s
+    rr     atomic.Uint64       // round-robin 計數器
+    healthMu    sync.Mutex
+    healthCache map[string]healthEntry  // group name -> {ok bool, at time.Time}，TTL 2s
+}
+
+type Store struct {
+    mu        sync.Mutex
+    path      string
+    Workflows map[string]string `json:"workflows"` // workflowId -> group name
+    IdemKeys  map[string]string `json:"idemKeys"`  // idempotency key -> workflowId
+}</code></pre>
+<p>狀態檔格式（<code>stateFile</code>，<code>MarshalIndent</code> 輸出）：</p>
+<pre><code>{
+  "workflows": {"4f06150c-8b29-4e60-9a3f-57a5699766a1": "group-a", "…": "group-b"},
+  "idemKeys":  {"mvp1-0": "4f06150c-8b29-4e60-9a3f-57a5699766a1"}
+}</code></pre>
+<table>
+<tr><th>Store 方法</th><th>語意</th></tr>
+<tr><td><code>OpenStore(path)</code></td><td>檔案不存在 → 空對照表啟動；存在但 JSON 損壞 → 回錯誤、程序不啟動（不默默丟對照表）；nil map 補空 map</td></tr>
+<tr><td><code>Record(workflowID, group, idemKey)</code></td><td>持鎖寫入兩張表後整檔持久化；idemKey 為空只記 workflow 對照</td></tr>
+<tr><td><code>GroupOf(workflowID)</code> / <code>WorkflowOf(idemKey)</code></td><td>持鎖查詢，回傳 (值, 是否存在)</td></tr>
+</table>
+
+<h3>3.6 核心流程（時序）</h3>
+<p><strong>建單 create</strong></p>
+<pre><code>Client ──POST /api/workflow/{name} (+Idempotency-Key?)──► Coordinator
+Coordinator: idemKey 命中? ──是──► 回原 workflowId + X-Idempotent-Replay: true（不建單）
+             │否
+             ▼ nextGroup(): rr.Add(1) 取起點，依序探測健康組（跳過不健康）
+             │   全部不健康 ──► 503 "no healthy conductor group"
+             ▼ forward POST {group.baseURL}/api/workflow/{name}（body 原樣）
+             │   轉發錯誤 ──► 502；上游 ≥300 ──► 透傳 status+body
+             ▼ 解析 workflowId（去空白與引號）→ store.Record(id, group, idemKey)
+             │   持久化失敗 ──► 500（workflow 已存在，訊息含 workflowId，大聲失敗不假裝成功）
+             ▼ 200 workflowId + X-Conductor-Group</code></pre>
+<p><strong>Sticky 查詢 get</strong>：查 <code>store.GroupOf(id)</code> → 未知回 404（不 fan-out 猜測）→ 對照組不在設定回 500 → 轉發 <code>GET {baseURL}/api/workflow/{id}</code> → 透傳回應 + <code>X-Conductor-Group</code>。注意：查詢<strong>不做健康檢查</strong>，原組掛掉時轉發失敗回 502，不改送其他組（workflow 只存在於原組）。</p>
+<p><strong>Metadata fan-out</strong>：依設定順序<strong>循序</strong>轉發到每一組（不論健康與否）→ 全部 &lt;300 回 200；任一失敗收集錯誤、全部跑完後回 502 與 <code>errors[]</code> 清單。部分成功是可能狀態（先成功的組已註冊），因註冊為 upsert，修正後整批重送安全。</p>
+<p><strong>Health / 選組</strong>：<code>healthy(g)</code> 先查 2 秒 TTL 快取，過期才 <code>GET {baseURL}/health</code>，200 才算健康（連線錯誤、非 200 皆不健康）。<code>nextGroup</code> 計數器每次建單前進一格，從該起點依序找第一個健康組：不健康組被跳過、其餘組維持相對輪詢順序；等權分配。</p>
+
+<h3>3.7 併發與持久化</h3>
+<table>
+<tr><th>機制</th><th>實作</th><th>語意 / 注意</th></tr>
+<tr><td>Round-robin 計數</td><td><code>atomic.Uint64.Add(1)</code></td><td>併發建單不重複取號；計數器在程序重啟後歸零，分配起點回到第一組</td></tr>
+<tr><td>健康快取</td><td><code>sync.Mutex</code> 保護 map，TTL 2s</td><td>查快取與實際探測不在同一臨界區：快取同時過期時可能重複探測，後寫者覆蓋，結果仍正確；健康狀態最多延遲 2 秒反映</td></tr>
+<tr><td>對照表讀寫</td><td><code>Store.mu</code> 全域鎖</td><td>Record/查詢互斥；但建單的「查 idemKey → 建單 → Record」不在同一臨界區，<strong>同 key 併發重送仍可能各建一單</strong>（見限制）</td></tr>
+<tr><td>持久化</td><td>寫 <code>stateFile.tmp</code> 後 <code>os.Rename</code>（atomic rename），目錄 0755、檔案 0644</td><td>讀者不會看到半寫入檔案；未做 fsync，斷電可能遺失最後一筆；整檔重寫，成本隨對照表大小 O(n)</td></tr>
+<tr><td>Record 失敗</td><td>map 已更新、寫檔失敗回錯誤</td><td>程序內查詢仍命中（記憶體有對照），但重啟後遺失；API 回 500 並記錄 ERROR log</td></tr>
+</table>
+
+<h3>3.8 錯誤與 partial failure 語意</h3>
+<table>
+<tr><th>情境</th><th>回應</th><th>系統狀態 / 客戶端應對</th></tr>
+<tr><td>全部組不健康時建單</td><td>503</td><td>未建單；稍後以同 Idempotency-Key 重試安全</td></tr>
+<tr><td>建單轉發連線失敗</td><td>502</td><td>不確定上游是否已建單；以同 key 重試，若先前其實成功且已 Record 會 replay，未 Record 則可能重複（已知限制）</td></tr>
+<tr><td>上游建單回 ≥300</td><td>透傳 status+body</td><td>未建單、未記對照；修正請求後重試</td></tr>
+<tr><td>對照表持久化失敗</td><td>500，訊息含 workflowId</td><td>workflow 已在該組執行；需人工修復 stateFile，否則重啟後 sticky 查詢 404</td></tr>
+<tr><td>Metadata 部分組失敗</td><td>502 + errors[]</td><td>部分組已註冊（upsert）；修復失敗組後整批重送</td></tr>
+<tr><td>Sticky 查詢原組掛掉</td><td>502</td><td>不改送其他組；等原組恢復（在途 workflow 不跨組重跑）</td></tr>
+<tr><td>查詢未知 workflowId</td><td>404</td><td>對照表無此 id（非經 Coordinator 建立、或狀態遺失）；不 fan-out 猜測，MVP-2 再定義</td></tr>
+<tr><td>任一組不健康時 /health</td><td>503 + 各組狀態</td><td>建單仍可走健康組；/health 的 503 表示「不完全健康」，非 Coordinator 本身故障</td></tr>
+</table>
+
+<h2>4. 設計取捨與限制</h2>
+<table>
+<tr><th>決策</th><th>取捨</th><th>演進時機</th></tr>
+<tr><td>workflowId→group 對照表（本機 JSON）</td><td>單程序可運作、重啟不遺失；Conductor UUID 無法編碼 group，改 ID 格式影響所有下游，故不用編碼方案</td><td>Coordinator 多副本前換共享儲存（如 MariaDB 表），否則各副本對照不一致</td></tr>
+<tr><td>等權 round-robin</td><td>組別同規格時分配均勻、實作最小</td><td>容量不同 / drain 需求出現時加權（MVP-4 依量測）</td></tr>
+<tr><td>健康檢查即時探測 + 2s 快取</td><td>不需背景 goroutine 與 registry；狀態延遲 ≤2s</td><td>組數變多或探測成本上升時改背景探測</td></tr>
+<tr><td>Metadata 循序 fan-out、任一失敗 502</td><td>錯誤清單完整、順序確定；延遲為各組總和</td><td>組數變多時改並行 fan-out + 逾時預算（MVP-2 一併定義）</td></tr>
+<tr><td>Worker 直接 poll 所屬組</td><td>Coordinator 不在 task 路徑上，不成瓶頸</td><td>MVP-3 notify 喚醒帶 groupId 維持邊界</td></tr>
+</table>
+<div class="warn"><strong>已知限制（未實作，非缺陷隱瞞）</strong>：無認證/TLS；轉發不帶 query string 與 Content-Type 以外 header（Conductor 的 <code>includeTasks</code> 等查詢參數、認證 header 目前會被丟棄，MVP-2 前需補）；同 Idempotency-Key 併發建單有 race；idemKey 與 workflow 對照永不過期、無清理；signal/terminate 等帶 workflowId 的寫入操作尚未開放路由（目前只有查詢）；跨組 search 與 metadata 列表合併未實作（MVP-2）。</div>
+
+<h2>5. 測試證據對照表</h2>
+<p>Real test：<code>bash deploy/mvp1/real-test.sh</code> 真實啟動 MariaDB + ES + 兩組 Conductor + Coordinator，測試 client 為 <code>deploy/mvp1/test_mvp1.py</code>（phase1 兩組皆上線、phase2 停 group-b）。</p>
+<table>
+<tr><th>介面 / 行為</th><th>Real test 證據</th><th>結果</th></tr>
+<tr><td><code>GET /health</code></td><td><code>coordinator health: 200 {"groups":{"group-a":true,"group-b":true},"healthy":true}</code>；停 group-b 後 health 顯示 group-b=false</td><td>通過</td></tr>
+<tr><td>Metadata fan-out（taskdefs + workflow）</td><td><code>metadata synced to all groups via coordinator</code>，兩組皆能執行該 workflow type</td><td>通過</td></tr>
+<tr><td>Round-robin 建單</td><td>連續 10 單交替落點，<code>distribution: {'group-a': 5, 'group-b': 5}</code></td><td>通過</td></tr>
+<tr><td>Idempotency replay</td><td>重送 <code>mvp1-0</code> 回原 id <code>4f06150c-…</code> 且 <code>X-Idempotent-Replay: true</code></td><td>通過</td></tr>
+<tr><td>Worker group affinity</td><td>每組 worker 只 poll 自己那組，共完成 10 個 task</td><td>通過</td></tr>
+<tr><td>Sticky 查詢 + X-Conductor-Group</td><td>10 個 workflow 經 Coordinator 查詢，落點 header 與建單一致，status 全部 COMPLETED</td><td>通過</td></tr>
+<tr><td>Database 隔離</td><td><code>conductor_group_a.workflow</code> 5 筆 / <code>conductor_group_b.workflow</code> 5 筆；workflow 在另一組查詢 404</td><td>通過</td></tr>
+<tr><td>停組切流（nextGroup 跳過不健康）</td><td>停 group-b 後新建 4 單全部落 group-a，完成且 sticky 正確；PHASE1_EXIT=0、PHASE2_EXIT=0、MVP1_PASS=yes</td><td>通過</td></tr>
+<tr><td>未知 id 404 / 全部不健康 503 / metadata partial 502 / 同 key 併發 / Coordinator 重啟後對照表還原</td><td>本階未覆蓋（程式碼行為見 3.1、3.7、3.8）</td><td>未驗證，列入後續</td></tr>
+</table>
+
+<h2>6. 未解問題與下一步 MVP-2</h2>
 <ul>
 <li><strong>版本</strong>：實跑映像 <code>conductoross/conductor:3.22.0</code>（3.21.x 映像未發布），設定以 v3.21.22 為準；嚴格 3.21.22 需原始碼 build，待決策。</li>
 <li><strong>VM 變體</strong>：MariaDB 走 Unix socket、ES 走 IPv6 <code>[::1]</code>、Conductor Java 在 host 執行；正式部署仍用 TCP 設定。</li>
-<li><strong>對照表</strong>：目前本機 JSON 檔，單 Coordinator 程序適用；多副本前換共享儲存（MariaDB 表）。</li>
-<li><strong>下一步 MVP-2</strong>：跨組 search fan-out 合併（排序/分頁）、metadata 列表合併、逾時與 partial result 語意。</li>
+<li><strong>MVP-2 fan-out</strong>：跨組 search 合併（全域排序/分頁語意）、metadata 列表合併、逾時預算與 partial result 語意（停一組時回傳其餘組結果並標示 partial）；同時補齊轉發的 query string 與必要 header，並把未知 workflowId 的處理（fan-out 查找或維持 404）定案。</li>
+<li><strong>之後</strong>：MVP-3 Redis + notify gRPC 喚醒；MVP-4 故障演練、擴組 ramp/drain、加權 round-robin、對照表共享儲存與單元測試補齊。</li>
 </ul>
 </body>
 </html>
