@@ -51,7 +51,8 @@ def workflow_def(description="mvp2 echo"):
                    "type": "SIMPLE",
                    "inputParameters": {"message": "${workflow.input.message}"}}],
         "inputParameters": ["message"],
-        "outputParameters": {"result": "${echo_ref.output.result}"}}
+        "outputParameters": {"result": "${echo_ref.output.result}"},
+        "ownerEmail": "mvp2@example.com"}
 
 
 def complete_all_tasks():
@@ -103,7 +104,8 @@ def phase1():
         "name": TASK, "retryCount": 0, "timeoutSeconds": 3600,
         "responseTimeoutSeconds": 60, "inputKeys": ["message"],
         "outputKeys": ["result"], "timeoutPolicy": "TIME_OUT_WF",
-        "retryLogic": "FIXED", "retryDelaySeconds": 5}])
+        "retryLogic": "FIXED", "retryDelaySeconds": 5,
+        "ownerEmail": "mvp2@example.com"}])
     assert status < 300, f"taskdefs: {status} {body}"
     status, _, body = call("POST", f"{COORD}/api/metadata/workflow",
                            workflow_def())

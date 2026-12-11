@@ -1,0 +1,74 @@
+<!DOCTYPE html>
+<html lang="zh-Hant"><head><meta charset="utf-8">
+<title>Conductor 3.21.22 全鏈對照與 V1 凍結報告</title>
+<style>
+body{font-family:system-ui,-apple-system,"Noto Sans TC",sans-serif;max-width:920px;margin:32px auto;padding:0 20px;line-height:1.65;color:#1a1a1a}
+h1{font-size:24px}h2{font-size:18px;margin-top:28px;border-bottom:2px solid #eee;padding-bottom:4px}
+table{border-collapse:collapse;width:100%;margin:12px 0;font-size:14px}
+th,td{border:1px solid #ddd;padding:7px 9px;text-align:left;vertical-align:top}
+th{background:#f6f6f6}code{background:#f2f2f2;padding:1px 5px;border-radius:4px;font-size:13px}
+pre{background:#111;color:#eee;padding:14px;border-radius:8px;overflow:auto;font-size:13px}
+.verdict{background:#eef6ee;border-left:4px solid #3a7d44;padding:12px 16px}
+.warn{background:#fff8e6;border-left:4px solid #d9a400;padding:12px 16px}
+.small{color:#666;font-size:13px}
+</style></head><body>
+<h1>Conductor 3.21.22 全鏈對照與 V1 凍結報告</h1>
+<p class="small">2026-12-11 · VM 變體（MariaDB Unix socket、ES IPv6、host Java）· 官方 boot jar：org.conductoross:conductor-server:3.21.22（Maven Central，sha256 f6d3cc8d…a540，457,946,416 bytes）</p>
+
+<div class="verdict"><strong>結論：全鏈通過，V1 可凍結。</strong>
+MVP-0～MVP-4 的 real test 已用 Conductor 3.21.22 本體逐階段重跑，全部 PASS；
+3.21.22 自此為驗證基準，3.22.0 結果不再作為版本依據。唯一行為差異是
+3.21.22 強制 definition 帶 <code>ownerEmail</code>（見差異表）。
+重跑：<code>bash deploy/v1-32122/full-chain.sh</code>。</div>
+
+<h2>1. 系統拓撲（不變）</h2>
+<pre>Client ─► Coordinator（Go，多副本，MariaDB 對照表）
+            │ round-robin 建單 / sticky 查詢 / fan-out 合併
+            ├─► Group A/B/C：Conductor 3.21.22
+            │     同 MariaDB instance、每組獨立 database（DB+queue）
+            │     ES indexPrefix 每組隔離（search）
+            └─ task_publisher SCHEDULED 事件（純設定）
+                  ─► Notify ingest ─► Redis Streams ─► gRPC stream 喚醒 worker（K=3）
+Worker：保底 poll 30–60s+jitter、重連先 poll、喚醒空 poll 短重 poll</pre>
+
+<h2>2. 全鏈結果與證據</h2>
+<table>
+<tr><th>階段</th><th>結果</th><th>關鍵證據（3.21.22 實測）</th></tr>
+<tr><td>MVP-0 單組</td><td>PASS 112s</td><td>MariaDB DB+queue（<code>conductor.queue.type=mysql</code> 明設）、Flyway v8、pollCount=1、queueWaitTime=287ms、COMPLETED、ES search totalHits=1、queue_message 清空</td></tr>
+<tr><td>MVP-1 兩組</td><td>PASS 171s</td><td>round-robin 5/5、sticky 10/10 COMPLETED、idempotency replay 同 id、停 group-b 後 4 單全落 group-a 且 sticky 正確</td></tr>
+<tr><td>MVP-2 fan-out</td><td>PASS 182s</td><td>兩組各 10、search totalHits=20 全域排序分頁、每組 direct search=10（indexPrefix 真隔離）、metadata 去重、漂移 409 列 group-a/group-b、停組 partial 只回 group-a + X-Partial</td></tr>
+<tr><td>MVP-3 喚醒</td><td>PASS 236s</td><td>idle 10s 只 poll 1 次；喚醒完成 WAKE_A 1.02s（event_age 742ms）、WAKE_B 1.07s、WAKE_GPU 0.54s；retry 2.88s 短重 poll 接住；7 訂閱者 matched=7 woken=3；停 Notify/Redis 保底零遺失、恢復後 0.27s 喚醒</td></tr>
+<tr><td>MVP-4 穩定性</td><td>PASS 429s</td><td>Coordinator 雙副本 20 建單 10/10；同 key 10 併發只建 1（9 replay）、digest 不符 409；drain 新單全避開、disabled sticky 410 + search partial；擴 group-c 三組 10/10/10 零失敗；認證/TLS、Notify 雙副本</td></tr>
+</table>
+<p>單元測試 <code>go test ./...</code> 全過。容器/程序已清理，port 全釋放。</p>
+
+<h2>3. 關鍵介面設計（V1 凍結，摘要）</h2>
+<table>
+<tr><th>介面</th><th>凍結語意</th></tr>
+<tr><td><code>POST /api/workflow/{name}</code></td><td>round-robin 健康 active 組；Idempotency-Key 選填、digest 綁 body、同 key 不同 body 409、unknown outcome 409 不重打；<code>X-Conductor-Group</code></td></tr>
+<tr><td><code>GET /api/workflow/{id}</code> / <code>GET /api/workflow/search</code></td><td>sticky + 未知 fan-out 回填 + disabled 410；search over-fetch 全域排序、partial header、全掛 502、深分頁上限 1000</td></tr>
+<tr><td>metadata POST/PUT/GET</td><td>fan-out 同步、列表去重、漂移 409</td></tr>
+<tr><td><code>/admin/groups</code> 等</td><td>admin key；active/draining/disabled、TTL 清理</td></tr>
+<tr><td>Notify ingest + Redis Stream + gRPC Subscribe</td><td>路徑 token、只取 SCHEDULED 關鍵欄位、stream ack/pending 重播、配對喚醒 K=3（多副本上限 K×副本數）、HEARTBEAT</td></tr>
+<tr><td>Conductor 設定基準</td><td>queue.type=mysql 明設、每組獨立 database/帳號、indexPrefix、task_publisher+workflow_publisher、只訂閱 SCHEDULED、publisher timeout 調大、<strong>definition 必帶 ownerEmail</strong></td></tr>
+</table>
+<p class="small">完整清單見 docs/v1-freeze.md。V1 內不做破壞性變更；改語意需升版並重跑全鏈。</p>
+
+<h2>4. 與 3.22.0 差異</h2>
+<table>
+<tr><th>項目</th><th>3.21.22</th><th>3.22.0</th><th>影響</th></tr>
+<tr><td>ownerEmail</td><td><strong>強制</strong>，缺失回 ConstraintViolationException</td><td>寬鬆接受缺失</td><td>註冊 definition 必須帶；fixture 已補，雙版本相容</td></tr>
+<tr><td>設定鍵（queue/indexPrefix/publisher）</td><td colspan="2">一致</td><td>無</td></tr>
+<tr><td>Flyway / schema</td><td colspan="2">皆 v8</td><td>無</td></tr>
+<tr><td>SCHEDULED 事件（含 retry 提早發、workflow 連帶事件）</td><td colspan="2">一致</td><td>喚醒設計不變</td></tr>
+<tr><td>喚醒延遲</td><td>完成 0.54–1.07s</td><td>0.73–1.09s</td><td>同量級，無退化（VM 趨勢值）</td></tr>
+</table>
+<div class="warn">過程插曲（非版本問題）：首跑 MVP-1/2 因前階段容器未釋放 port 13306/19200 而 MariaDB bind 失敗；
+full-chain.sh 已加每階段前強制清理與 port 等待，之後全過。</div>
+
+<h2>5. 取捨、限制與下一步</h2>
+<ul>
+<li>V1 接受限制：慢 ingest 反壓（生產需快回+LB+監控，HA 未驗）、rate limit 不阻擋 poll、容量為 VM 趨勢值、mTLS/OIDC 後補、private notify/shard 整合暫緩。</li>
+<li>下一步建議：生產環境部署驗證（TCP 全鏈、ingest LB、MariaDB 連線池隔離量測）；之後再議 notify/shard 取長補短移植。</li>
+</ul>
+</body></html>

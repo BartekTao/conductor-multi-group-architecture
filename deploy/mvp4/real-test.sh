@@ -16,6 +16,11 @@ set -uo pipefail
 cd "$(dirname "$0")"
 ROOT="$(cd ../.. && pwd)"
 APP="$ROOT/.local/conductor-app"
+# Conductor jar under test; default is the extracted 3.22.0 image jar.
+# For the 3.21.22 full-chain comparison set CONDUCTOR_JAR to the
+# Maven Central 3.21.22 boot jar (see deploy/v1-32122/).
+CONDUCTOR_JAR="${CONDUCTOR_JAR:-$APP/conductor-server.jar}"
+echo "CONDUCTOR_JAR=$CONDUCTOR_JAR"
 JAVA="$APP/jvm/java-21-openjdk-amd64/bin/java"
 GO="${GO:-$HOME/.local/go/bin/go}"
 TOKEN="mvp4-notify-token-dev"
@@ -40,7 +45,7 @@ cleanup() {
 trap cleanup EXIT
 cleanup
 
-[ -x "$JAVA" ] && [ -f "$APP/conductor-server.jar" ] || {
+[ -x "$JAVA" ] && [ -f "$CONDUCTOR_JAR" ] || {
   echo "FAIL: extracted conductor app missing under $APP"; exit 1; }
 
 echo "== build coordinator + notify + worker"
@@ -158,7 +163,7 @@ EOF
   env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
     "$JAVA" -Xms128m -Xmx448m \
     -DCONDUCTOR_CONFIG_FILE="$WORK/config-$name.properties" \
-    -cp "$APP/conductor-server.jar:$ROOT/deploy/mvp0/ext/mariadb-java-client-3.4.1.jar:$ROOT/deploy/mvp0/ext/jna-5.17.0.jar:$ROOT/deploy/mvp0/ext/jna-platform-5.17.0.jar" \
+    -cp "$CONDUCTOR_JAR:$ROOT/deploy/mvp0/ext/mariadb-java-client-3.4.1.jar:$ROOT/deploy/mvp0/ext/jna-5.17.0.jar:$ROOT/deploy/mvp0/ext/jna-platform-5.17.0.jar" \
     org.springframework.boot.loader.launch.JarLauncher \
     >"$LOGDIR/conductor-$name.log" 2>&1 &
   echo $!

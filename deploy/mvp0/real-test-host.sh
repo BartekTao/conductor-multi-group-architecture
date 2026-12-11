@@ -9,6 +9,11 @@ set -uo pipefail
 cd "$(dirname "$0")"
 ROOT="$(cd ../.. && pwd)"
 APP="$ROOT/.local/conductor-app"
+# Conductor jar under test; default is the extracted 3.22.0 image jar.
+# For the 3.21.22 full-chain comparison set CONDUCTOR_JAR to the
+# Maven Central 3.21.22 boot jar (see deploy/v1-32122/).
+CONDUCTOR_JAR="${CONDUCTOR_JAR:-$APP/conductor-server.jar}"
+echo "CONDUCTOR_JAR=$CONDUCTOR_JAR"
 JAVA="$APP/jvm/java-21-openjdk-amd64/bin/java"
 : "${MARIADB_ROOT_PASSWORD:=mvp0-root-dev}"
 : "${MARIADB_PASSWORD:=conductor_group_a}"
@@ -26,7 +31,7 @@ cleanup() {
 trap cleanup EXIT
 cleanup
 
-[ -x "$JAVA" ] && [ -f "$APP/conductor-server.jar" ] || {
+[ -x "$JAVA" ] && [ -f "$CONDUCTOR_JAR" ] || {
   echo "FAIL: extracted conductor app missing under $APP"; exit 1; }
 
 rm -rf /tmp/mvp0-sock; mkdir -p /tmp/mvp0-sock; chmod 777 /tmp/mvp0-sock
@@ -65,7 +70,7 @@ echo "starting Conductor on host..."
 env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
   "$JAVA" -Xms256m -Xmx768m \
   -DCONDUCTOR_CONFIG_FILE="$APP/config-host.properties" \
-  -cp "$APP/conductor-server.jar:$PWD/ext/mariadb-java-client-3.4.1.jar:$PWD/ext/jna-5.17.0.jar:$PWD/ext/jna-platform-5.17.0.jar" \
+  -cp "$CONDUCTOR_JAR:$PWD/ext/mariadb-java-client-3.4.1.jar:$PWD/ext/jna-5.17.0.jar:$PWD/ext/jna-platform-5.17.0.jar" \
   org.springframework.boot.loader.launch.JarLauncher \
   >"$LOGDIR/conductor.log" 2>&1 &
 COND_PID=$!

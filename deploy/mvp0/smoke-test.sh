@@ -7,7 +7,8 @@ echo "== register task definition"
 curl -sf -X POST "$API/metadata/taskdefs" -H 'Content-Type: application/json' -d '[{
   "name": "mvp0_echo_task", "retryCount": 0, "timeoutSeconds": 3600, "responseTimeoutSeconds": 60,
   "inputKeys": ["message"], "outputKeys": ["result"],
-  "timeoutPolicy": "TIME_OUT_WF", "retryLogic": "FIXED", "retryDelaySeconds": 5
+  "timeoutPolicy": "TIME_OUT_WF", "retryLogic": "FIXED", "retryDelaySeconds": 5,
+  "ownerEmail": "mvp0@example.com"
 }]'; echo
 
 echo "== register workflow definition"
@@ -18,7 +19,8 @@ curl -sf -X POST "$API/metadata/workflow" -H 'Content-Type: application/json' -d
     "type": "SIMPLE", "inputParameters": {"message": "${workflow.input.message}"}
   }],
   "inputParameters": ["message"],
-  "outputParameters": {"result": "${echo_ref.output.result}"}
+  "outputParameters": {"result": "${echo_ref.output.result}"},
+  "ownerEmail": "mvp0@example.com"
 }'; echo
 
 echo "== start workflow"

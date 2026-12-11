@@ -47,9 +47,10 @@
 
 ## MVP-4：穩定性與 V1
 
-- [ ] 單組故障演練、擴組 ramp、drain
-- [ ] 容量與資源用量量測
-- [ ] 第一版穩定後補單元測試
-- [ ] 對照既有 notify / shard Go 專案並合併（待開放讀取）
+- [x] 單組故障演練、擴組 ramp、drain
+- [x] 容量與資源用量量測（VM 趨勢值）
+- [x] 第一版穩定後補單元測試（16 個，go test 全過）
+- [x] 對照既有 notify / shard Go 專案（分析完成，整合暫緩，private 程式碼不進公開 repo）
+- [x] 3.21.22 全鏈對照（MVP-0～4 boot jar 重跑全過）→ V1 凍結，見 docs/v1-freeze.md
 
 **過關條件**：故障情境下其他組照常接單完成；擴組不影響在途 workflow。
