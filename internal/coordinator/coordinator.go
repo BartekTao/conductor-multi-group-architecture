@@ -1,12 +1,14 @@
-// Package coordinator implements the MVP-1 Coordinator gateway:
-// round-robin create workflow across healthy Conductor groups, sticky
-// workflow queries via a persisted workflowId -> group mapping, metadata
-// fan-out to every group, and idempotency-key de-duplication on create.
-// Cross-group search fan-out/merge is MVP-2 and intentionally absent.
+// Package coordinator implements the Coordinator gateway: round-robin
+// create workflow across healthy Conductor groups, sticky workflow
+// queries via a persisted workflowId -> group mapping, metadata fan-out
+// to every group, idempotency-key de-duplication on create, and (MVP-2)
+// cross-group search/metadata fan-out merge with partial-result headers
+// plus unknown-workflowId lookup with mapping backfill.
 package coordinator
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -24,10 +26,16 @@ type Group struct {
 }
 
 type Config struct {
-	Listen    string  `json:"listen"`
-	StateFile string  `json:"stateFile"`
-	Groups    []Group `json:"groups"`
+	Listen string `json:"listen"`
+	// StateFile persists the workflowId -> group mapping.
+	StateFile string `json:"stateFile"`
+	// FanoutTimeoutMs bounds each cross-group fan-out (search, metadata
+	// list, unknown-id lookup). Zero means the 3000ms default.
+	FanoutTimeoutMs int     `json:"fanoutTimeoutMs"`
+	Groups          []Group `json:"groups"`
 }
+
+const defaultFanoutTimeoutMs = 3000
 
 func (c *Config) Validate() error {
 	if c.Listen == "" {
@@ -38,6 +46,12 @@ func (c *Config) Validate() error {
 	}
 	if len(c.Groups) == 0 {
 		return fmt.Errorf("at least one group is required")
+	}
+	if c.FanoutTimeoutMs < 0 {
+		return fmt.Errorf("fanoutTimeoutMs must be >= 0")
+	}
+	if c.FanoutTimeoutMs == 0 {
+		c.FanoutTimeoutMs = defaultFanoutTimeoutMs
 	}
 	seen := map[string]bool{}
 	for i := range c.Groups {
@@ -85,7 +99,12 @@ func (c *Coordinator) Handler() http.Handler {
 	mux.HandleFunc("GET /health", c.handleHealth)
 	mux.HandleFunc("POST /api/metadata/taskdefs", c.handleMetadata)
 	mux.HandleFunc("POST /api/metadata/workflow", c.handleMetadata)
+	mux.HandleFunc("GET /api/metadata/taskdefs", c.handleMetadataList)
+	mux.HandleFunc("GET /api/metadata/workflow", c.handleMetadataList)
 	mux.HandleFunc("POST /api/workflow/{name}", c.handleCreate)
+	// Concrete search route must win over /api/workflow/{id}, which would
+	// otherwise treat "search" as a workflowId.
+	mux.HandleFunc("GET /api/workflow/search", c.handleSearch)
 	mux.HandleFunc("GET /api/workflow/{id}", c.handleGet)
 	return mux
 }
@@ -163,7 +182,7 @@ func (c *Coordinator) handleMetadata(w http.ResponseWriter, r *http.Request) {
 	}
 	var failures []string
 	for _, g := range c.cfg.Groups {
-		status, respBody, err := c.forward(g, http.MethodPost, r.URL.Path, body, r.Header.Get("Content-Type"))
+		status, respBody, err := c.forward(g, http.MethodPost, r.URL.RequestURI(), body, r.Header)
 		if err != nil || status >= 300 {
 			failures = append(failures, fmt.Sprintf("%s: status=%d err=%v body=%s", g.Name, status, err, respBody))
 		}
@@ -197,7 +216,7 @@ func (c *Coordinator) handleCreate(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "no healthy conductor group", http.StatusServiceUnavailable)
 		return
 	}
-	status, respBody, err := c.forward(g, http.MethodPost, r.URL.Path, body, r.Header.Get("Content-Type"))
+	status, respBody, err := c.forward(g, http.MethodPost, r.URL.RequestURI(), body, r.Header)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
@@ -226,7 +245,9 @@ func (c *Coordinator) handleGet(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	groupName, ok := c.store.GroupOf(id)
 	if !ok {
-		http.Error(w, "unknown workflowId (no group mapping)", http.StatusNotFound)
+		// No mapping (e.g. created directly on a group, or state was
+		// cleared): fan out, backfill on hit.
+		c.lookupWorkflow(w, r, id)
 		return
 	}
 	g, ok := c.groupByName(groupName)
@@ -234,7 +255,7 @@ func (c *Coordinator) handleGet(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "mapped group not in config: "+groupName, http.StatusInternalServerError)
 		return
 	}
-	status, respBody, err := c.forward(g, http.MethodGet, r.URL.Path, nil, "")
+	status, respBody, err := c.forward(g, http.MethodGet, r.URL.RequestURI(), nil, r.Header)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
@@ -245,17 +266,32 @@ func (c *Coordinator) handleGet(w http.ResponseWriter, r *http.Request) {
 	w.Write(respBody)
 }
 
-func (c *Coordinator) forward(g Group, method, path string, body []byte, contentType string) (int, []byte, error) {
+func (c *Coordinator) fanoutTimeout() time.Duration {
+	if c.cfg.FanoutTimeoutMs <= 0 {
+		return defaultFanoutTimeoutMs * time.Millisecond
+	}
+	return time.Duration(c.cfg.FanoutTimeoutMs) * time.Millisecond
+}
+
+func (c *Coordinator) forward(g Group, method, path string, body []byte, headers http.Header) (int, []byte, error) {
+	return c.forwardCtx(context.Background(), g, method, path, body, headers)
+}
+
+// forwardCtx proxies one request to a group. path includes the query
+// string; only end-to-end headers the upstream needs are forwarded.
+func (c *Coordinator) forwardCtx(ctx context.Context, g Group, method, path string, body []byte, headers http.Header) (int, []byte, error) {
 	var reader io.Reader
 	if body != nil {
 		reader = bytes.NewReader(body)
 	}
-	req, err := http.NewRequest(method, g.BaseURL+path, reader)
+	req, err := http.NewRequestWithContext(ctx, method, g.BaseURL+path, reader)
 	if err != nil {
 		return 0, nil, err
 	}
-	if contentType != "" {
-		req.Header.Set("Content-Type", contentType)
+	for _, name := range []string{"Content-Type", "Accept", "Authorization"} {
+		if v := headers.Get(name); v != "" {
+			req.Header.Set(name, v)
+		}
 	}
 	resp, err := c.client.Do(req)
 	if err != nil {

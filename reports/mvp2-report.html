@@ -1,0 +1,206 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MVP-2 工程報告：跨組 fan-out 合併</title>
+<style>
+body{font-family:system-ui,-apple-system,"Noto Sans TC",sans-serif;max-width:980px;margin:2rem auto;padding:0 1rem;line-height:1.65;color:#1a1a1a}
+h1{font-size:1.6rem;margin-bottom:.2rem} h2{font-size:1.25rem;margin-top:2.2rem;border-bottom:2px solid #ddd;padding-bottom:.3rem}
+h3{font-size:1.05rem;margin-top:1.6rem}
+.pass{background:#e7f6ec;border:1px solid #2e9e5b;border-radius:8px;padding:1rem}
+.warn{background:#fff7e6;border:1px solid #d9a441;border-radius:8px;padding:.8rem 1rem}
+table{border-collapse:collapse;width:100%;margin:.8rem 0;font-size:.93rem}
+td,th{border:1px solid #ddd;padding:.45rem .6rem;text-align:left;vertical-align:top}
+th{background:#f5f5f5}
+code{background:#f3f3f3;padding:.1rem .3rem;border-radius:4px;word-break:break-all;font-size:.9em}
+pre{background:#16181d;color:#e8e8e8;border-radius:8px;padding:1rem;overflow-x:auto;line-height:1.5;font-size:.88rem}
+pre code{background:none;color:inherit;padding:0}
+.small{color:#555;font-size:.9rem}
+nav{background:#f7f7f7;border:1px solid #e2e2e2;border-radius:8px;padding:.8rem 1rem}
+nav ol{margin:.3rem 0;padding-left:1.4rem}
+</style>
+</head>
+<body>
+<h1>MVP-2 工程報告：跨組 fan-out 合併</h1>
+<p class="small">2026-12-11 · real test · 兩組 Conductor + Go Coordinator · 對應 <a href="https://github.com/BartekTao/conductor-multi-group-architecture/issues/3">issue #3</a></p>
+
+<nav><strong>目錄（top-down）</strong>
+<ol>
+<li>結論</li><li>系統拓撲</li><li>關鍵介面設計</li><li>設計取捨與限制</li><li>測試證據對照表</li><li>未解問題與下一步 MVP-3</li>
+</ol></nav>
+
+<h2>1. 結論</h2>
+<div class="pass"><strong>MVP-2 通過。</strong>跨組 fan-out 合併已實作並以真實服務驗證：兩組各建 10 個 workflow，merged search 以 <code>size=5</code> 分四頁，聯集 20 個不重複、全域 <code>startTime:DESC</code> 排序正確、每筆 <code>conductorGroup</code> 與建單落點一致；metadata 列表去重、漂移回 409；清空對照表後未知 workflowId fan-out 找到並回填；停掉 group-b 後 search 與 metadata 列表回 partial 結果（<code>X-Partial: true</code>、<code>X-Failed-Groups: group-b</code>）。重跑指令：<code>bash deploy/mvp2/real-test.sh</code>（<code>MVP2_PASS=yes</code>）。</div>
+
+<table>
+<tr><th>項目</th><th>結果</th></tr>
+<tr><td>Search 分頁合併</td><td>四頁聯集 20 unique，totalHits=20，全域排序正確</td></tr>
+<tr><td>Query 篩選</td><td><code>workflowType + status=COMPLETED</code> totalHits=20（兩組總和）</td></tr>
+<tr><td>Metadata 去重 / 漂移</td><td>相同 definition 只一份；group-b 改 description 後列表回 409</td></tr>
+<tr><td>未知 id 回填</td><td>Coordinator 以空對照重啟後 GET 命中原組並回填，第二次 sticky</td></tr>
+<tr><td>Partial</td><td>停 group-b：search totalHits=10 只回 group-a + partial header</td></tr>
+<tr><td>守門</td><td><code>start+size&gt;1000</code>、非白名單 sort、非法方向皆 400</td></tr>
+</table>
+
+<div class="warn"><strong>重要發現（修正 MVP-1 認知）：</strong>ES7 模組實際綁定的設定是 <code>conductor.elasticsearch.indexPrefix</code>（預設 <code>conductor</code>），官方範例的 <code>indexName</code> 在 3.22.0 被忽略——MVP-1 因此兩組共用同一 ES index 而未被察覺（當時未測 search）。MVP-2 改用 <code>indexPrefix=conductor_group_a/b</code> 後，每組 index 真正隔離（<code>conductor_group_a_workflow</code> docs.count=10），direct search 每組 totalHits=10。MVP-1 腳本已同步修正。</div>
+
+<h2>2. 系統拓撲</h2>
+<pre><code>Client ──► Coordinator :18080 (Go, stdlib only)
+             ├─ create: round-robin 健康組 (MVP-1)
+             ├─ GET workflow/{id}: 對照表 sticky；未知 id fan-out 回填 (MVP-2)
+             ├─ GET workflow/search: 並行 fan-out + over-fetch 合併 (MVP-2)
+             └─ GET metadata/*: 並行 fan-out + 去重/漂移 409 (MVP-2)
+                    │                    │
+             group-a :8081          group-b :8082   (Conductor 3.22.0 映像*)
+                    │                    │
+             MariaDB 同 instance、database conductor_group_a / conductor_group_b
+             ES 同 cluster、indexPrefix conductor_group_a / conductor_group_b
+Worker 直接 poll 自己那組（group affinity，不經 Coordinator）</code></pre>
+<table>
+<tr><th>元件</th><th>位址 / 隔離</th><th>版本 / 備註</th></tr>
+<tr><td>Coordinator</td><td>127.0.0.1:18080；對照表 JSON 檔</td><td>Go，<code>cmd/coordinator</code> + <code>internal/coordinator</code>（coordinator.go / fanout.go / store.go）</td></tr>
+<tr><td>Conductor group-a / b</td><td>:8081 / :8082；MariaDB database 各自獨立</td><td>映像 3.22.0（3.21.x 未發布，設定以 v3.21.22 為準）</td></tr>
+<tr><td>MariaDB</td><td>同 instance；queue+DB，<code>conductor.queue.type=mysql</code></td><td>10.11；VM 變體走 Unix socket</td></tr>
+<tr><td>Elasticsearch</td><td>同 cluster :19200；每組 indexPrefix</td><td>7.17.11；VM 變體走 IPv6 [::1]</td></tr>
+</table>
+<p class="small">* 正式部署仍用 TCP；Unix socket / IPv6 是 VM 網路政策下的測試變體。</p>
+
+<h2>3. 關鍵介面設計</h2>
+<h3>3.1 API 端點總表（MVP-2 新增/變更粗體）</h3>
+<table>
+<tr><th>Method / Path</th><th>用途</th><th>成功回應</th><th>錯誤碼</th></tr>
+<tr><td>GET /health</td><td>每組健康狀態</td><td>200 {healthy, groups}</td><td>任一組不健康 503</td></tr>
+<tr><td>POST /api/metadata/taskdefs<br>POST /api/metadata/workflow</td><td>註冊 fan-out 全部組</td><td>200</td><td>任一失敗 502 {errors[]}</td></tr>
+<tr><td><strong>GET /api/metadata/workflow</strong><br><strong>GET /api/metadata/taskdefs</strong></td><td>列表 fan-out 合併去重</td><td>200 去重後陣列</td><td>漂移 409；部分失敗 200+partial header；全部失敗 502</td></tr>
+<tr><td>POST /api/workflow/{name}</td><td>round-robin 建單</td><td>200 workflowId + X-Conductor-Group</td><td>無健康組 503；上游錯誤透傳；對照寫入失敗 500</td></tr>
+<tr><td><strong>GET /api/workflow/search</strong></td><td>跨組 search 合併</td><td>200 {totalHits, results[]+conductorGroup}</td><td>參數非法 400；部分失敗 200+partial；全部失敗 502</td></tr>
+<tr><td>GET /api/workflow/{id}</td><td>sticky 查詢；<strong>未知 id fan-out 回填</strong></td><td>200 workflow + X-Conductor-Group</td><td>全部 404 才 404；部分失敗無命中 502</td></tr>
+</table>
+<p>路由注意：<code>GET /api/workflow/search</code> 是具體 pattern，優先於 <code>GET /api/workflow/{id}</code>，不會把 <code>search</code> 當 workflowId。</p>
+
+<h3>3.2 Header 語意</h3>
+<table>
+<tr><th>Header</th><th>方向</th><th>語意</th></tr>
+<tr><td><code>Idempotency-Key</code></td><td>請求</td><td>建單冪等鍵；重送回原 workflowId</td></tr>
+<tr><td><code>X-Conductor-Group</code></td><td>回應</td><td>workflow 落點/來源組</td></tr>
+<tr><td><code>X-Idempotent-Replay: true</code></td><td>回應</td><td>本次為冪等重送，未新建</td></tr>
+<tr><td><code>X-Partial: true</code></td><td>回應</td><td>結果只涵蓋部分組，body 維持 Conductor 原 schema</td></tr>
+<tr><td><code>X-Failed-Groups: group-b</code></td><td>回應</td><td>失敗組清單（逗號分隔）</td></tr>
+</table>
+<p>轉發層保留 query string 與 <code>Content-Type</code> / <code>Accept</code> / <code>Authorization</code>；逐跳 header 不轉發。</p>
+
+<h3>3.3 Search 合併演算法</h3>
+<pre><code>輸入 start, size, sort（預設 startTime:DESC）, query, freeText
+守門: start&gt;=0, size&gt;0, start+size &lt;= 1000，sort 欄位白名單
+      {startTime, endTime, updateTime} x {ASC, DESC}，違反回 400 且不 fan-out
+每組請求: GET /api/workflow/search?start=0&amp;size=start+size&amp;sort=...&amp;query=...
+          （over-fetch：全域頁 [start,start+size) 的任一筆必在某組前 start+size 筆內）
+合併: 串接 results，每筆加 conductorGroup；依 sort 欄位全域排序
+      （時間欄位為 ISO-8601 字串，解析為 epoch ms 比較）
+      tie-breaker: workflowId 升冪（穩定順序）
+切頁: merged[start : start+size]；totalHits = Σ 成功組 totalHits</code></pre>
+
+<h3>3.4 請求 / 回應範例（real test 實際）</h3>
+<pre><code>GET /api/workflow/search?start=0&amp;size=5&amp;sort=startTime:DESC&amp;query=workflowType = 'mvp2_echo_workflow'
+→ 200 {"totalHits":20,"results":[
+    {"workflowId":"988866ab-...","conductorGroup":"group-b",
+     "startTime":"2026-12-11T01:58:19.567Z","status":"COMPLETED", ...}, ...]}
+
+停 group-b 後同一查詢:
+→ 200 X-Partial: true, X-Failed-Groups: group-b
+  {"totalHits":10,"results":[group-a 的 5 筆]}
+
+GET /api/metadata/workflow（group-b definition 已漂移）
+→ 409 {"conflicts":[{"groups":["group-a","group-b"],
+        "key":"mvp2_echo_workflow:1"}],
+       "error":"metadata drift between groups"}
+
+GET /api/workflow/search?start=995&amp;size=6 → 400
+GET /api/workflow/search?sort=workflowId:DESC → 400</code></pre>
+
+<h3>3.5 設定檔 schema</h3>
+<pre><code>{
+  "listen": "127.0.0.1:18080",
+  "stateFile": ".local/mvp2/coordinator-state.json",
+  "fanoutTimeoutMs": 3000,
+  "groups": [
+    {"name": "group-a", "baseURL": "http://127.0.0.1:8081"},
+    {"name": "group-b", "baseURL": "http://127.0.0.1:8082"}
+  ]
+}</code></pre>
+<table>
+<tr><th>欄位</th><th>必填</th><th>驗證</th></tr>
+<tr><td>listen / stateFile</td><td>是</td><td>非空</td></tr>
+<tr><td>fanoutTimeoutMs</td><td>否</td><td>&gt;=0；0 或未給 = 3000。單次 fan-out 整體逾時預算</td></tr>
+<tr><td>groups[]</td><td>是，至少一組</td><td>name/baseURL 非空、name 不可重複、baseURL 去尾斜線且不含 /api</td></tr>
+</table>
+
+<h3>3.6 內部型別與儲存</h3>
+<pre><code>type Config struct { Listen, StateFile string; FanoutTimeoutMs int; Groups []Group }
+type Group struct { Name, BaseURL string }
+type groupResult struct { group Group; status int; body []byte; err error } // fan-out 單組結果，config 順序
+type Store struct { // JSON 檔，mutex + tmp/atomic rename
+  Workflows map[string]string // workflowId -&gt; group
+  IdemKeys  map[string]string // idempotencyKey -&gt; workflowId
+}</code></pre>
+<p>Metadata 去重 key：workflow 為 <code>name:version</code>、taskdef 為 <code>name</code>；內容比較用 canonical JSON（忽略 <code>createTime</code>/<code>updateTime</code>，各組註冊時間必然不同）。</p>
+
+<h3>3.7 核心流程</h3>
+<pre><code>search:   守門 400? ─► 並行 fan-out（context timeout fanoutTimeoutMs）
+          ─► 成功組 over-fetch 結果合併排序切頁；失敗組記入 X-Failed-Groups
+          ─► 全部失敗 502；部分失敗 200+partial
+metadata: 並行 fan-out ─► 依 key 去重 ─► 同 key 內容不同 = 漂移 409（列組別）
+          ─► 部分失敗 200+partial（漂移檢查只涵蓋成功組）
+未知 id:  對照命中 ─► sticky 直送
+          對照未命中 ─► 並行 fan-out GET ─► 任一 200: 回填對照 + 回傳
+          ─► 全部 404: 404；部分失敗且無命中: 502（不誤報不存在）</code></pre>
+<p>Fan-out 不先以健康檢查過濾：health cache 有 2 秒 TTL，過濾會漏查剛恢復的組且無標示；直接打、失敗計入 partial，語意更誠實。並行以 goroutine + context 執行，延遲取決於最慢組而非總和；結果以 config 順序收集，輸出確定性不依完成順序。</p>
+
+<h3>3.8 錯誤與 partial failure 語意</h3>
+<table>
+<tr><th>情境</th><th>回應</th><th>客戶端應對</th></tr>
+<tr><td>search 部分組逾時/5xx</td><td>200 + X-Partial + X-Failed-Groups，totalHits 只計成功組</td><td>標示結果不完整；需要完整時稍後重查</td></tr>
+<tr><td>search 全部組失敗</td><td>502 {errors[]}</td><td>重試；檢查各組健康</td></tr>
+<tr><td>metadata 漂移</td><td>409 {conflicts[{key,groups}]}</td><td>先修 metadata 同步，不要選邊用</td></tr>
+<tr><td>metadata 部分失敗且無漂移</td><td>200 + partial header</td><td>列表可能缺該組獨有 definition</td></tr>
+<tr><td>未知 id 部分失敗無命中</td><td>502</td><td>不可當不存在；重試</td></tr>
+<tr><td>未知 id 全部 404</td><td>404</td><td>workflow 不存在</td></tr>
+<tr><td>deep pagination / 非白名單 sort</td><td>400，不 fan-out</td><td>縮小窗口或改 sort</td></tr>
+</table>
+
+<h2>4. 設計取捨與限制</h2>
+<table>
+<tr><th>決策</th><th>取捨</th><th>演進時機</th></tr>
+<tr><td>over-fetch + 本機合併排序</td><td>簡單正確；成本 O(start+size)/組</td><td>頁深/組數變大時評估 cursor/search_after</td></tr>
+<tr><td>partial 只用 header</td><td>body 相容 Conductor schema；客戶端須主動檢查 header</td><td>客戶端需要時再加 body 欄位</td></tr>
+<tr><td>未知 id fan-out 回填</td><td>對照遺失自癒；未知查詢成本打全部組</td><td>對照表換共享儲存後仍保留為修復路徑</td></tr>
+<tr><td>漂移回 409 不選邊</td><td>暴露同步問題；列表在漂移期間不可用</td><td>metadata 同步機制強化後漂移應趨近零</td></tr>
+<tr><td>sort 白名單三個時間欄位</td><td>本機可重排才合併；其他 sort 明確 400</td><td>有需求再逐一加欄位與型別處理</td></tr>
+</table>
+<p><strong>已知限制：</strong>無認證/TLS；對照表單程序（多副本前換 MariaDB 共享儲存）；等權 round-robin；同 Idempotency-Key 併發 race；對照永不過期；signal/terminate 等帶 id 的寫入操作尚未開放（只有 GET 查詢）；search 只合併 workflow，task search 未做；freeText/query 原樣轉發，語意由各組 ES 決定。</p>
+
+<h2>5. 測試證據對照表</h2>
+<table>
+<tr><th>介面 / 行為</th><th>Real test 證據</th><th>結果</th></tr>
+<tr><td>兩組啟動與隔離</td><td>Flyway 各到 conductor_group_a/b v8；direct search 每組 totalHits=10；ES index conductor_group_a_workflow docs.count=10</td><td>通過</td></tr>
+<tr><td>search 分頁合併</td><td>size=5 四頁聯集 20 unique、全域 startTime DESC、conductorGroup 與建單落點一致（page0 group-b/a 交錯）</td><td>通過</td></tr>
+<tr><td>query 篩選 totalHits</td><td>workflowType + status=COMPLETED → totalHits=20</td><td>通過</td></tr>
+<tr><td>metadata 去重</td><td>workflow/taskdef 列表各只一份</td><td>通過</td></tr>
+<tr><td>metadata 漂移 409</td><td>PUT 改 group-b description 後列表 409，conflicts key=mvp2_echo_workflow:1 groups=[group-a,group-b]</td><td>通過</td></tr>
+<tr><td>未知 id 回填</td><td>空對照重啟後 GET 命中 group-a 並回填 state 檔；第二次 sticky；不存在 id 404</td><td>通過</td></tr>
+<tr><td>partial search/metadata</td><td>停 group-b：search 200 totalHits=10 只 group-a + X-Partial/X-Failed-Groups；metadata 列表同 header</td><td>通過</td></tr>
+<tr><td>400 守門</td><td>start=995,size=6 / sort=workflowId:DESC / sort=startTime:UP 皆 400</td><td>通過</td></tr>
+<tr><td>全部組失敗 502</td><td>假上游邏輯驗證涵蓋 partial；真實停兩組未跑</td><td>未驗證（real）</td></tr>
+<tr><td>fan-out 逾時預算</td><td>fanoutTimeoutMs=3000 已實作；慢組情境未真實注入</td><td>未驗證（real）</td></tr>
+</table>
+<p class="small">指令：<code>bash deploy/mvp2/real-test.sh</code> → PHASE1_EXIT=0、PHASE2_EXIT=0、PHASE3_EXIT=0、MVP2_PASS=yes。測試容器/程序已清理，腳本可重跑。過程中發現並修正：init SQL 目錄權限、ES indexPrefix 設定鍵、search 時間為 ISO 字串需解析、workflow def 更新須用 PUT 帶陣列。</p>
+
+<h2>6. 未解問題與下一步 MVP-3</h2>
+<ul>
+<li>版本：實跑映像 3.22.0（3.21.x 未發布），設定以 v3.21.22 為準；嚴格 3.21.22 需原始碼 build，待決策。indexPrefix 行為以 3.22.0 jar 驗證，3.21.22 需再確認。</li>
+<li>VM 變體：MariaDB Unix socket、ES IPv6、Conductor Java host 執行；正式部署 TCP。</li>
+<li>下一步 MVP-3：Redis task status event + Notify（Go）gRPC stream 喚醒 worker，含保底 poll、重連先 poll、防 thundering herd；event 必須帶 groupId，維持 worker group affinity。</li>
+</ul>
+</body>
+</html>

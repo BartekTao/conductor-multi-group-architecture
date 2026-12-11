@@ -26,11 +26,13 @@
 
 ## MVP-2：fan-out 合併
 
-- [ ] 跨組 search 合併（排序/分頁語意）
-- [ ] metadata 列表合併
-- [ ] 逾時與部分失敗（partial result）語意
+- [x] 跨組 search 合併（排序/分頁語意）
+- [x] metadata 列表合併
+- [x] 逾時與部分失敗（partial result）語意
 
 **過關條件**：停掉一組時查詢仍回傳其餘組結果並標示 partial；合併結果順序正確。
+
+**結果（2026-12-11 通過）**：兩組各建 10 workflow，search size=5 四頁聯集 20 不重複、全域排序正確、conductorGroup 一致；metadata 去重、漂移 409；空對照重啟後未知 id fan-out 回填；停 group-b 後 partial 只回 group-a。證據見 reports/mvp2-report.html，重跑 `bash deploy/mvp2/real-test.sh`。發現 ES 每組隔離須用 `conductor.elasticsearch.indexPrefix`（`indexName` 在 3.22.0 被忽略，MVP-1 腳本已修正）。
 
 ## MVP-3：Redis + notify 喚醒
 
