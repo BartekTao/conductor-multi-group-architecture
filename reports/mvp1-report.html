@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MVP-1 報告：Coordinator round-robin</title>
+<style>
+body{font-family:system-ui,-apple-system,"Noto Sans TC",sans-serif;max-width:880px;margin:2rem auto;padding:0 1rem;line-height:1.65;color:#1a1a1a}
+h1{font-size:1.6rem} h2{font-size:1.2rem;margin-top:2rem;border-bottom:2px solid #e5e5e5;padding-bottom:.3rem}
+.pass{background:#e7f6ec;border:1px solid #2e9e5b;border-radius:8px;padding:1rem}
+table{border-collapse:collapse;width:100%} td,th{border:1px solid #ddd;padding:.45rem .6rem;text-align:left}
+code{background:#f3f3f3;padding:.1rem .3rem;border-radius:4px;word-break:break-all}
+.small{color:#555;font-size:.9rem}
+</style>
+</head>
+<body>
+<h1>MVP-1 報告：Coordinator round-robin</h1>
+<p class="small">2026-12-11 · real test · 兩組 Conductor + Go Coordinator</p>
+
+<h2>結論先行</h2>
+<div class="pass"><strong>MVP-1 通過。</strong>兩組 Conductor 共用同一個 MariaDB instance、不同 database（<code>conductor_group_a/b</code>），Go Coordinator round-robin 建單 10 個均勻分配 5/5，sticky 查詢全部命中原組且 COMPLETED，停掉 group-b 後新 workflow 全部改去 group-a。</div>
+
+<h2>狀態</h2>
+<table>
+<tr><th>項目</th><th>結果</th></tr>
+<tr><td>Coordinator（Go）</td><td><code>cmd/coordinator</code> + <code>internal/coordinator</code>；round-robin、健康檢查、metadata fan-out、idempotency key、workflowId→group 對照表（JSON 持久化）</td></tr>
+<tr><td>兩組 Conductor</td><td>group-a :8081 / group-b :8082，Flyway 各套用 8 migrations 到各自 database v8</td></tr>
+<tr><td>MariaDB</td><td>單一 instance 10.11，queue+DB（<code>conductor.queue.type=mysql</code>），每組獨立 database 與帳號</td></tr>
+<tr><td>Elasticsearch</td><td>單一 cluster 7.17.11，每組獨立 index（<code>conductor_group-a/b</code>）</td></tr>
+<tr><td>GitHub</td><td><a href="https://github.com/BartekTao/conductor-multi-group-architecture/issues/2">issue #2</a></td></tr>
+</table>
+
+<h2>測試證據</h2>
+<table>
+<tr><th>驗證</th><th>證據</th></tr>
+<tr><td>Round-robin 分配</td><td>連續建 10 個 workflow：<code>{'group-a': 5, 'group-b': 5}</code>，交替落點</td></tr>
+<tr><td>Metadata 同步</td><td>經 Coordinator 註冊 task/workflow definition，兩組皆可執行</td></tr>
+<tr><td>Worker 完成</td><td>每組 worker 直接 poll 自己那組，共完成 10 個 task</td></tr>
+<tr><td>Sticky 查詢</td><td>10 個 workflow 經 Coordinator 查詢全部命中原組（<code>X-Conductor-Group</code> 一致）且 status=COMPLETED</td></tr>
+<tr><td>Idempotency</td><td>重送 <code>Idempotency-Key: mvp1-0</code> 回傳原 workflowId <code>4f06150c-8b29-4e60-9a3f-57a5699766a1</code>，未重複建單</td></tr>
+<tr><td>Database 隔離</td><td><code>conductor_group_a</code> workflow 表 5 筆、<code>conductor_group_b</code> 5 筆；workflow 在另一組查詢回 404</td></tr>
+<tr><td>停組切流</td><td>停掉 group-b 後 Coordinator health 顯示 group-b=false；新建 4 個 workflow 全部落 group-a，完成且 sticky 正確</td></tr>
+<tr><td>重跑方式</td><td><code>bash deploy/mvp1/real-test.sh</code>（EXIT=0、MVP1_PASS=yes）；測試容器/程序已清理</td></tr>
+</table>
+
+<h2>問題與下一步</h2>
+<ul>
+<li><strong>版本</strong>：實跑映像 <code>conductoross/conductor:3.22.0</code>（3.21.x 映像未發布），設定以 v3.21.22 為準；嚴格 3.21.22 需原始碼 build，待決策。</li>
+<li><strong>VM 變體</strong>：MariaDB 走 Unix socket、ES 走 IPv6 <code>[::1]</code>、Conductor Java 在 host 執行；正式部署仍用 TCP 設定。</li>
+<li><strong>對照表</strong>：目前本機 JSON 檔，單 Coordinator 程序適用；多副本前換共享儲存（MariaDB 表）。</li>
+<li><strong>下一步 MVP-2</strong>：跨組 search fan-out 合併（排序/分頁）、metadata 列表合併、逾時與 partial result 語意。</li>
+</ul>
+</body>
+</html>

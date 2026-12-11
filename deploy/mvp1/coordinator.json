@@ -1,0 +1,1 @@
+{"groups":[{"baseURL":"http://127.0.0.1:8081","name":"group-a"},{"baseURL":"http://127.0.0.1:8082","name":"group-b"}],"listen":"127.0.0.1:18080","stateFile":".local/mvp1/coordinator-state.json"}

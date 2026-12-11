@@ -52,5 +52,5 @@ Client / 上游系統
 ## 目前狀態
 
 - 架構設計空間已完成（Coordinator + notify 版本）。
-- MVP-0 進行中：先驗證 Conductor 3.21.22 社群版 MariaDB persistence/queue 支援完整度，再真實啟動最小組合。
+- MVP-0 已通過（MariaDB DB+queue、ES search 全流程）；MVP-1 已通過（兩組 + Go Coordinator round-robin、sticky、idempotency、database 隔離、停組切流），見 reports/mvp1-report.html。
 - 既有 notify / shard 兩個 Go 專案尚未納入（待開放讀取後對照合併）。

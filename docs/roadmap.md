@@ -6,21 +6,21 @@
 
 ## MVP-0：單組最小閉環
 
-- [ ] 驗證 Conductor 3.21.22 MariaDB persistence/queue 支援完整度（原始碼 + 真實啟動）
-- [ ] Podman 真實啟動 Conductor + MariaDB + Elasticsearch
-- [ ] 註冊最小 task / workflow definition
-- [ ] 啟動 workflow，worker poll 並完成 task
-- [ ] 查詢 workflow 狀態為 COMPLETED，search 能命中
-- [ ] 啟動腳本與設定進 repo，HTML top-down 報告
+- [x] 驗證 Conductor 3.21.22 MariaDB persistence/queue 支援完整度（原始碼 + 真實啟動）
+- [x] Podman 真實啟動 Conductor + MariaDB + Elasticsearch
+- [x] 註冊最小 task / workflow definition
+- [x] 啟動 workflow，worker poll 並完成 task
+- [x] 查詢 workflow 狀態為 COMPLETED，search 能命中
+- [x] 啟動腳本與設定進 repo，HTML top-down 報告
 
 **過關條件**：上述全部以真實服務完成，證據可重現。若 MariaDB queue 不支援，記錄證據並提出替代（Redis queue 或補 queue DAO），不假裝成功。
 
 ## MVP-1：兩組 + Coordinator 基本路由
 
-- [ ] 兩組 Conductor（同一個 MariaDB instance、每組獨立 database 如 `conductor_group_a`/`conductor_group_b` + 各自 ES index，不同 port）
-- [ ] Coordinator（Go）：create workflow round-robin、帶 workflowId 直送原組
-- [ ] definition 同步到兩組
-- [ ] 建單 idempotency
+- [x] 兩組 Conductor（同一個 MariaDB instance、每組獨立 database 如 `conductor_group_a`/`conductor_group_b` + 各自 ES index，不同 port）
+- [x] Coordinator（Go）：create workflow round-robin、帶 workflowId 直送原組
+- [x] definition 同步到兩組
+- [x] 建單 idempotency
 
 **過關條件**：連續建單分散兩組；查詢/signal/terminate 命中原組；重試不重複建單。
 
