@@ -29,11 +29,22 @@ import (
 	notifyv1 "github.com/BartekTao/conductor-multi-group-architecture/internal/notify/notifyv1"
 )
 
+// GroupConfig is one Conductor group a worker polls/subscribes to.
+type GroupConfig struct {
+	GroupID      string `json:"groupId"`
+	ConductorURL string `json:"conductorURL"`
+}
+
 type Config struct {
 	WorkerID     string `json:"workerId"`
 	GroupID      string `json:"groupId"`
 	ConductorURL string `json:"conductorURL"` // own group only, e.g. http://127.0.0.1:8081
-	NotifyAddr   string `json:"notifyAddr"`   // gRPC, e.g. 127.0.0.1:18091
+	// Groups, when set, overrides GroupID/ConductorURL: the worker
+	// subscribes to wakeups for every listed group and polls each
+	// group (test/composite deployments where workflows round-robin
+	// across groups but one worker pool serves all of them).
+	Groups     []GroupConfig `json:"groups"`
+	NotifyAddr string        `json:"notifyAddr"` // gRPC, e.g. 127.0.0.1:18091
 	// NotifyAddrs lists Notify replicas in preference order; on
 	// reconnect the worker rotates to the next address, so losing
 	// one replica fails over to another. Overrides NotifyAddr.
@@ -56,9 +67,18 @@ func (c *Config) Validate() error {
 	if len(c.NotifyAddrs) == 0 && c.NotifyAddr != "" {
 		c.NotifyAddrs = []string{c.NotifyAddr}
 	}
-	if c.WorkerID == "" || c.GroupID == "" || c.ConductorURL == "" ||
+	if len(c.Groups) == 0 && c.GroupID != "" && c.ConductorURL != "" {
+		c.Groups = []GroupConfig{{GroupID: c.GroupID, ConductorURL: c.ConductorURL}}
+	}
+	if c.WorkerID == "" || len(c.Groups) == 0 ||
 		len(c.NotifyAddrs) == 0 || len(c.TaskTypes) == 0 {
-		return fmt.Errorf("workerId, groupId, conductorURL, notifyAddr(s) and taskTypes are required")
+		return fmt.Errorf("workerId, group(s), notifyAddr(s) and taskTypes are required")
+	}
+	for i := range c.Groups {
+		if c.Groups[i].GroupID == "" || c.Groups[i].ConductorURL == "" {
+			return fmt.Errorf("groups[%d]: groupId and conductorURL are required", i)
+		}
+		c.Groups[i].ConductorURL = strings.TrimRight(c.Groups[i].ConductorURL, "/")
 	}
 	c.ConductorURL = strings.TrimRight(c.ConductorURL, "/")
 	if c.FallbackPollSec <= 0 {
@@ -89,18 +109,20 @@ type task struct {
 // pollOnce polls each task type once; returns tasks executed.
 func (w *Worker) pollOnce(ctx context.Context, reason string) int {
 	done := 0
-	for _, tt := range w.cfg.TaskTypes {
-		for {
-			t, err := w.poll(ctx, tt)
-			if err != nil {
-				log.Printf("worker=%s poll %s error: %v", w.cfg.WorkerID, tt, err)
-				break
+	for _, g := range w.cfg.Groups {
+		for _, tt := range w.cfg.TaskTypes {
+			for {
+				t, err := w.poll(ctx, g, tt)
+				if err != nil {
+					log.Printf("worker=%s group=%s poll %s error: %v", w.cfg.WorkerID, g.GroupID, tt, err)
+					break
+				}
+				if t == nil {
+					break
+				}
+				w.execute(ctx, g, t)
+				done++
 			}
-			if t == nil {
-				break
-			}
-			w.execute(ctx, t)
-			done++
 		}
 	}
 	log.Printf("worker=%s poll reason=%s executed=%d polls_total=%d wakes_total=%d",
@@ -108,12 +130,12 @@ func (w *Worker) pollOnce(ctx context.Context, reason string) int {
 	return done
 }
 
-func (w *Worker) poll(ctx context.Context, taskType string) (*task, error) {
+func (w *Worker) poll(ctx context.Context, g GroupConfig, taskType string) (*task, error) {
 	q := url.Values{"workerid": {w.cfg.WorkerID}}
 	if w.cfg.Domain != "" {
 		q.Set("domain", w.cfg.Domain)
 	}
-	u := fmt.Sprintf("%s/api/tasks/poll/%s?%s", w.cfg.ConductorURL, taskType, q.Encode())
+	u := fmt.Sprintf("%s/api/tasks/poll/%s?%s", g.ConductorURL, taskType, q.Encode())
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return nil, err
@@ -138,12 +160,33 @@ func (w *Worker) poll(ctx context.Context, taskType string) (*task, error) {
 	return &t, nil
 }
 
-// execute is the example handler: echo completion, except input
-// {"failFirst":true} fails the first attempt so retry wakeup can be
-// exercised end to end.
-func (w *Worker) execute(ctx context.Context, t *task) {
+// execute is the example handler. Input conventions for tests:
+// {"failFirst":true} fails the first attempt (retry wakeup),
+// {"sleepMs":N} sleeps before completing (fork timing / kill
+// mid-task; "sleepFirstAttemptOnly":true limits it to retryCount 0),
+// {"value":"x"} completes with result "x><taskDefName>" so chained
+// workflows can verify data flow. Otherwise echo completion.
+func (w *Worker) execute(ctx context.Context, g GroupConfig, t *task) {
+	log.Printf("worker=%s executing group=%s type=%s task=%s workflow=%s retryCount=%d",
+		w.cfg.WorkerID, g.GroupID, t.TaskDefName, t.TaskID, t.WorkflowInstanceID, t.RetryCount)
+	if ms, _ := t.InputData["sleepMs"].(float64); ms > 0 {
+		firstOnly, _ := t.InputData["sleepFirstAttemptOnly"].(bool)
+		if !firstOnly || t.RetryCount == 0 {
+			if ms > 60000 {
+				ms = 60000
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(time.Duration(ms) * time.Millisecond):
+			}
+		}
+	}
 	status := "COMPLETED"
-	output := map[string]any{"result": "done-by-" + w.cfg.WorkerID}
+	output := map[string]any{"result": "done-by-" + w.cfg.WorkerID, "worker": w.cfg.WorkerID}
+	if v, _ := t.InputData["value"].(string); v != "" {
+		output["result"] = v + ">" + t.TaskDefName
+	}
 	if fail, _ := t.InputData["failFirst"].(bool); fail && t.RetryCount == 0 {
 		status = "FAILED"
 		output = map[string]any{"error": "failFirst"}
@@ -155,7 +198,7 @@ func (w *Worker) execute(ctx context.Context, t *task) {
 		"outputData":         output,
 	})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
-		w.cfg.ConductorURL+"/api/tasks", bytes.NewReader(body))
+		g.ConductorURL+"/api/tasks", bytes.NewReader(body))
 	if err != nil {
 		log.Printf("worker=%s update build: %v", w.cfg.WorkerID, err)
 		return
@@ -168,8 +211,8 @@ func (w *Worker) execute(ctx context.Context, t *task) {
 	}
 	io.Copy(io.Discard, resp.Body)
 	resp.Body.Close()
-	log.Printf("worker=%s executed task=%s status=%s retryCount=%d http=%d",
-		w.cfg.WorkerID, t.TaskID, status, t.RetryCount, resp.StatusCode)
+	log.Printf("worker=%s executed group=%s type=%s task=%s workflow=%s status=%s retryCount=%d http=%d",
+		w.cfg.WorkerID, g.GroupID, t.TaskDefName, t.TaskID, t.WorkflowInstanceID, status, t.RetryCount, resp.StatusCode)
 }
 
 // wakeRepollBackoff is the short re-poll sequence after an empty
@@ -210,7 +253,9 @@ func (w *Worker) Run(ctx context.Context) error {
 	// true = real wakeup (drain + short re-poll), false = poll-first
 	// after (re)connect (single poll, no re-poll chain).
 	wakeCh := make(chan bool, 1)
-	go w.subscribeLoop(ctx, wakeCh)
+	for _, g := range w.cfg.Groups {
+		go w.subscribeLoop(ctx, g.GroupID, wakeCh)
+	}
 
 	fallback := time.NewTimer(w.fallbackDelay())
 	defer fallback.Stop()
@@ -240,7 +285,7 @@ func (w *Worker) fallbackDelay() time.Duration {
 	return base - base/4 + jitter
 }
 
-func (w *Worker) subscribeLoop(ctx context.Context, wakeCh chan<- bool) {
+func (w *Worker) subscribeLoop(ctx context.Context, groupID string, wakeCh chan<- bool) {
 	backoff := time.Second
 	attempt := 0
 	for ctx.Err() == nil {
@@ -248,7 +293,7 @@ func (w *Worker) subscribeLoop(ctx context.Context, wakeCh chan<- bool) {
 		// address, reconnects fail over to the next replica.
 		addr := w.cfg.NotifyAddrs[attempt%len(w.cfg.NotifyAddrs)]
 		attempt++
-		established, err := w.subscribeOnce(ctx, addr, wakeCh)
+		established, err := w.subscribeOnce(ctx, addr, groupID, wakeCh)
 		if established {
 			backoff = time.Second // healthy stream: reset backoff
 		}
@@ -284,7 +329,7 @@ func (w *Worker) transportCredentials() (credentials.TransportCredentials, error
 	}), nil
 }
 
-func (w *Worker) subscribeOnce(ctx context.Context, addr string, wakeCh chan<- bool) (bool, error) {
+func (w *Worker) subscribeOnce(ctx context.Context, addr, groupID string, wakeCh chan<- bool) (bool, error) {
 	creds, err := w.transportCredentials()
 	if err != nil {
 		return false, err
@@ -295,7 +340,7 @@ func (w *Worker) subscribeOnce(ctx context.Context, addr string, wakeCh chan<- b
 	}
 	defer conn.Close()
 	stream, err := notifyv1.NewNotifyClient(conn).Subscribe(ctx, &notifyv1.SubscribeRequest{
-		WorkerId: w.cfg.WorkerID, GroupId: w.cfg.GroupID,
+		WorkerId: w.cfg.WorkerID, GroupId: groupID,
 		TaskTypes: w.cfg.TaskTypes, Domain: w.cfg.Domain, Token: w.cfg.Token,
 	})
 	if err != nil {
@@ -313,7 +358,7 @@ func (w *Worker) subscribeOnce(ctx context.Context, addr string, wakeCh chan<- b
 		if first {
 			first = false
 			log.Printf("worker=%s subscribed notify=%s group=%s tasks=%v domain=%q",
-				w.cfg.WorkerID, addr, w.cfg.GroupID, w.cfg.TaskTypes, w.cfg.Domain)
+				w.cfg.WorkerID, addr, groupID, w.cfg.TaskTypes, w.cfg.Domain)
 			// Poll-first on (re)connect: cover anything missed while away.
 			select {
 			case wakeCh <- false:

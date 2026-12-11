@@ -543,14 +543,19 @@ func (s *Server) Subscribe(req *notifyv1.SubscribeRequest, stream notifyv1.Notif
 		return status.Error(codes.InvalidArgument, "worker_id, known group_id and task_types required")
 	}
 	sub := &subscriber{req: req, send: make(chan *notifyv1.Wakeup, 16)}
+	// Registry key is worker+group: one worker process may hold a
+	// subscription per group (composite pool serving all groups);
+	// keying by worker alone would let the second subscription
+	// silently replace the first (found by the composite test).
+	key := req.WorkerId + "\x00" + req.GroupId
 	s.mu.Lock()
-	s.subs[req.WorkerId] = sub
+	s.subs[key] = sub
 	s.mu.Unlock()
 	log.Printf("subscribe worker=%s group=%s tasks=%v domain=%q", req.WorkerId, req.GroupId, req.TaskTypes, req.Domain)
 	defer func() {
 		s.mu.Lock()
-		if s.subs[req.WorkerId] == sub {
-			delete(s.subs, req.WorkerId)
+		if s.subs[key] == sub {
+			delete(s.subs, key)
 		}
 		s.mu.Unlock()
 		log.Printf("unsubscribe worker=%s", req.WorkerId)
