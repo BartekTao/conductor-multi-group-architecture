@@ -1,3 +1,4 @@
 .env
 *.local.properties
 deploy/mvp0/ext/*.jar
+.local/

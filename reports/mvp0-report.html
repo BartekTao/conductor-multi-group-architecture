@@ -1,39 +1,40 @@
 <!DOCTYPE html>
 <html lang="zh-Hant"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>MVP-0 報告：Conductor + MariaDB + Elasticsearch</title>
-<style>body{font-family:system-ui,-apple-system,"Noto Sans TC",sans-serif;max-width:880px;margin:0 auto;padding:24px;line-height:1.65;color:#1a1a1a}h1{font-size:1.6rem}h2{margin-top:2rem;border-bottom:2px solid #ddd;padding-bottom:.3rem}.verdict{background:#fff4e5;border-left:5px solid #e69500;padding:12px 16px;border-radius:6px}.ok{color:#137333}.bad{color:#b3261e}code{background:#f1f1f1;padding:1px 5px;border-radius:4px}pre{background:#111;color:#eee;padding:12px;border-radius:8px;overflow-x:auto;font-size:.82rem}table{border-collapse:collapse;width:100%}td,th{border:1px solid #ddd;padding:8px;text-align:left}</style></head>
+<style>body{font-family:system-ui,-apple-system,"Noto Sans TC",sans-serif;max-width:880px;margin:0 auto;padding:24px;line-height:1.65;color:#1a1a1a}h1{font-size:1.6rem}h2{margin-top:2rem;border-bottom:2px solid #ddd;padding-bottom:.3rem}.verdict{background:#e6f4ea;border-left:5px solid #137333;padding:12px 16px;border-radius:6px}.ok{color:#137333}.warn{color:#b06000}code{background:#f1f1f1;padding:1px 5px;border-radius:4px}pre{background:#111;color:#eee;padding:12px;border-radius:8px;overflow-x:auto;font-size:.82rem}table{border-collapse:collapse;width:100%}td,th{border:1px solid #ddd;padding:8px;text-align:left}</style></head>
 <body>
 <h1>MVP-0 報告：Conductor + MariaDB（queue+DB）+ Elasticsearch</h1>
 <p>日期：2026-12-11（Asia/Taipei）・Repo：<a href="https://github.com/BartekTao/conductor-multi-group-architecture">BartekTao/conductor-multi-group-architecture</a>・Issue：<a href="https://github.com/BartekTao/conductor-multi-group-architecture/issues/1">#1</a></p>
+
 <h2>結論先行</h2>
-<div class="verdict"><strong>MVP-0 尚未完全通過，但已突破 DB 關卡。</strong>改走 Unix socket + MariaDB JDBC driver（+JNA）後，Flyway 成功套用 8 個 migration 到 <code>conductor_group_a</code>；Elasticsearch 7.17.11 真實啟動且 cluster green。最後卡在 Conductor 連 ES 的 other_tcp 核准卡逾時（ES client 30 秒 timeout，核准未及時），<code>es7IndexDAO</code> 初始化失敗，workflow smoke test 尚未執行，MariaDB queue poll 與 ES search 仍待驗證。需要使用者核准後重跑（腳本已加 ES 連線預熱，先觸發核准卡再啟動 Conductor）。</div>
+<div class="verdict"><strong>MVP-0 通過。</strong>單組 Conductor 真實啟動，MariaDB 同時做 DB 與 queue（<code>conductor.queue.type=mysql</code>，啟動橫幅確認 Queue Type: mysql），Elasticsearch 做 search：註冊 task/workflow definition → 啟動 workflow → worker poll 到 task → 完成 → workflow <strong>COMPLETED</strong> → ES search <strong>totalHits=1</strong> 命中。關鍵修正三個：queue 必須明設 <code>mysql</code>（不設會落到 sqlite 預設）、ES 連線改走 IPv6 loopback <code>[::1]</code>（VM 網路政策攔截 Java 的 IPv4 TCP）、search query 語法用 <code>workflowType = 'mvp0_echo_workflow'</code>。</div>
+
 <h2>狀態</h2>
 <table>
 <tr><th>項目</th><th>狀態</th><th>證據</th></tr>
-<tr><td>GitHub 文件推送</td><td class="ok">完成</td><td>commit <code>4f5dc25</code>；本輪更新（real-test.sh、socket config、init SQL、報告）待同步。</td></tr>
-<tr><td>MariaDB 10.11</td><td class="ok">真實啟動</td><td>10.11.20，database <code>conductor_group_a</code>，Unix socket 連線成功。</td></tr>
-<tr><td>Flyway migration</td><td class="ok">通過</td><td><code>Successfully applied 8 migrations to schema conductor_group_a, now at version v8</code>（含 queue message schema）。</td></tr>
-<tr><td>Elasticsearch 7.17.11</td><td class="ok">真實啟動</td><td>映像拉取成功，<code>_cluster/health</code> status green（port 19200）。</td></tr>
-<tr><td>Conductor health / workflow</td><td class="bad">未通過</td><td><code>es7IndexDAO: Invocation of init method failed</code>，根因 ES 連線 <code>SocketTimeoutException: 30,000 milliseconds timeout</code>／Connection reset，核准卡逾時。</td></tr>
-<tr><td>MariaDB queue poll / ES search</td><td class="bad">未驗證</td><td>smoke test 未執行到。官方說 MySQL 需獨立 queue，仍須實測 poll。</td></tr>
+<tr><td>MariaDB 10.11</td><td class="ok">真實啟動</td><td>database <code>conductor_group_a</code>；Flyway <code>Successfully applied 8 migrations … now at version v8</code>。</td></tr>
+<tr><td>Elasticsearch 7.17.11</td><td class="ok">真實啟動</td><td><code>_cluster/health</code> green；Conductor 建立 conductor_workflow 等 index。</td></tr>
+<tr><td>Conductor health</td><td class="ok">通過</td><td><code>{"healthy":true}</code>；Database Type: mysql、Queue Type: mysql、Indexing Type: elasticsearch。</td></tr>
+<tr><td>Workflow 全流程</td><td class="ok">通過</td><td>workflowId <code>60fe6344-2486-4eb1-b932-00e21ddb958e</code>，pollCount=1，queueWaitTime=406ms，status COMPLETED，output result=hello-mvp0-done。</td></tr>
+<tr><td>MariaDB queue</td><td class="ok">成立</td><td>明設 <code>conductor.queue.type=mysql</code> 後 worker 經 MariaDB queue poll 到 task；queue/queue_message 表存在，完成後 queue_message=0。</td></tr>
+<tr><td>ES search</td><td class="ok">通過</td><td><code>GET /api/workflow/search?query=workflowType = 'mvp0_echo_workflow'</code> → totalHits=1，status COMPLETED。</td></tr>
 </table>
+
 <h2>測試證據</h2>
-<ul>
-<li>版本：實跑 <code>conductoross/conductor:3.22.0</code>，因 3.21.x 映像未發布（manifest unknown）；設定以 v3.21.22 為準，移除 Redis queue 測 MariaDB queue。嚴格 3.21.22 需原始碼 build。</li>
-<li>VM 網路政策攔截 JDBC TCP 連 MariaDB（3306 與 13306 皆 EOF，核准後仍不及），改用共享 Unix socket 目錄 + MariaDB Connector/J 3.4.1 + JNA 5.17（3.x unix socket 需 JNA，缺 JNA 會報 <code>connect: The address can't be null</code>）。正式部署仍用 TCP 設定 <code>config-mariadb.properties</code>。</li>
-<li>修正 <code>conductor.indexing.type=elasticsearch</code>（缺此設定 IndexDAO bean 不存在）；ES 改 port 19200。</li>
-<li>架構：多組共用同一個 MariaDB instance、每組不同 database（conductor_group_a/b）；同 instance 競爭與故障域為已接受取捨，靠獨立 database/帳號/連線池/監控隔離。</li>
-<li>Podman 4.9.3 VM 重建後以快取 deb 重裝；需 <code>--network host</code>、storage 在 home、<code>keyring=false</code>。測試容器已清理。</li>
-</ul>
-<pre>Flyway: Successfully applied 8 migrations to schema `conductor_group_a`, now at version v8
-ES: {"status":"green","number_of_nodes":1}
-Conductor: es7IndexDAO init failed
-Caused by: java.net.SocketTimeoutException: 30,000 milliseconds timeout on connection</pre>
+<pre>health: {"healthResults":[],"suppressedHealthResults":[],"healthy":true}
+Successfully applied 8 migrations to schema `conductor_group_a`, now at version v8
+Database Type: mysql / Queue Type: mysql / Indexing Type: elasticsearch
+workflowId=60fe6344-2486-4eb1-b932-00e21ddb958e
+poll: taskType=mvp0_echo_task status=IN_PROGRESS pollCount=1 queueWaitTime=406
+workflow status: COMPLETED, output result=hello-mvp0-done
+search: {"totalHits":1,"results":[{"workflowType":"mvp0_echo_workflow","status":"COMPLETED",...}]}
+SMOKE_EXIT=0 SEARCH_OK=1 EXIT=0</pre>
+<p>重跑方式：<code>bash deploy/mvp0/real-test-host.sh</code>（VM 變體，見下）。</p>
+
 <h2>問題與下一步</h2>
-<ol>
-<li><strong>需要使用者核准後重跑</strong>：<code>deploy/mvp0/real-test.sh</code> 已加 ES 預熱連線先觸發 other_tcp 核准卡，請時限內核准（建議 always allow）。</li>
-<li>驗證：Conductor health → 註冊 task/workflow → 啟動 → worker poll 完成 → COMPLETED → ES search 命中 → MariaDB queue 成立（queue 表證據）。</li>
-<li>若 MariaDB queue 不通：Redis queue（官方建議）→ 補/修 queue DAO → 評估 Postgres。</li>
-<li>通過後 MVP-1：兩組（同 instance、a/b database）+ Coordinator round-robin、sticky 查詢。</li>
-</ol>
+<ul>
+<li><span class="warn">版本</span>：實跑映像 <code>conductoross/conductor:3.22.0</code>，因 3.21.x 映像未發布；設定以 v3.21.22 為準。嚴格 3.21.22 需從原始碼 build，列為後續決策。</li>
+<li><span class="warn">VM 變體</span>：本機測試因 VM 網路政策，MariaDB 走 Unix socket、ES 走 IPv6 loopback、Conductor Java 在 host 執行（jar/JVM 自映像萃取到 .local/，不進 repo）。正式部署仍用一般 TCP 設定（config-mariadb.properties）。</li>
+<li><strong>MVP-1 下一步</strong>：兩組 Conductor 共用同一個 MariaDB instance、不同 database（conductor_group_a/b）+ Go Coordinator round-robin 建單、workflowId sticky 查詢、metadata 同步；real test 驗證兩組隔離與輪詢分配。</li>
+</ul>
 </body></html>

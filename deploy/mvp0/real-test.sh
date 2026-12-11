@@ -86,7 +86,7 @@ echo "SMOKE_EXIT=$SMOKE_EXIT"
 
 echo "== search retry (indexing delay)"
 for i in $(seq 1 12); do
-  OUT=$(curl -sf -m 5 "http://127.0.0.1:8080/api/workflow/search?query=workflowType%3Dmvp0_echo_workflow" || echo '{}')
+  OUT=$(curl -sf -m 5 "http://127.0.0.1:8080/api/workflow/search?query=workflowType%20%3D%20%27mvp0_echo_workflow%27" || echo '{}')
   echo "$OUT" | head -c 500; echo
   echo "$OUT" | grep -q '"totalHits":[1-9]' && break
   sleep 5

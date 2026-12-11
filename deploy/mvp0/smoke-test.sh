@@ -5,7 +5,7 @@ API="${API:-http://127.0.0.1:8080/api}"
 
 echo "== register task definition"
 curl -sf -X POST "$API/metadata/taskdefs" -H 'Content-Type: application/json' -d '[{
-  "name": "mvp0_echo_task", "retryCount": 0, "timeoutSeconds": 60,
+  "name": "mvp0_echo_task", "retryCount": 0, "timeoutSeconds": 3600, "responseTimeoutSeconds": 60,
   "inputKeys": ["message"], "outputKeys": ["result"],
   "timeoutPolicy": "TIME_OUT_WF", "retryLogic": "FIXED", "retryDelaySeconds": 5
 }]'; echo
@@ -42,4 +42,4 @@ echo "== workflow status"
 curl -sf "$API/workflow/$WF_ID" | python3 -m json.tool | head -40
 
 echo "== search"
-curl -sf "$API/workflow/search?query=workflowType%3Dmvp0_echo_workflow" | head -c 2000; echo
+curl -sf "$API/workflow/search?query=workflowType%20%3D%20%27mvp0_echo_workflow%27" | head -c 2000; echo
