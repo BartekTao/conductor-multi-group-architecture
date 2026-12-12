@@ -83,3 +83,31 @@ publisher timeout 調大（read 3000/connect 1000ms）。
 - 容量數字為 VM 趨勢值；生產需在目標環境量測。
 - 認證為 API key / 路徑 token / worker token+TLS；mTLS 與 OIDC 後補。
 - 既有 private notify/shard 專案整合暫緩，未移植 private 程式碼。
+
+## 補遺（2026-12-12，綜合測試後）
+
+V1 凍結聲明（commit `f5a6d14`）之後，綜合測試（commit `2121545`，issue #8）
+抓到並修了一個凍結介面內的 bug：Notify 訂閱註冊表原本只用 `workerId` 當 key，
+同一 worker 同時訂閱兩個 Conductor group 時，第二條訂閱靜默覆蓋第一條，
+被覆蓋的組只能靠保底 poll（喚醒失效但不遺失）。已改為 `workerId+groupId`，
+gRPC 介面不變。**驗證基準因此更新為 commit `2121545`**（本補遺 commit 起以
+tag `v1.0.1` 標記）；照舊基準 `f5a6d14` 重現會拿到有此 bug 的版本。
+
+- 綜合測試證據（3.21.22、兩組）：線性三 task（alpha→beta→gamma）資料流逐欄正確；
+  fork 五 task（alpha→fork(beta,gamma)→join→delta→epsilon）平行重疊 1108ms、
+  join 等慢者、總時長 6.01s；6 worker instance（alpha 雙 instance）；
+  20 併發 workflow 兩組 10/10、80 task 各恰執行一次、alpha 分工 9/11；
+  retry 後完成；worker kill 後 15s responseTimeout 接手；
+  Notify 停機保底 poll 零遺失、恢復喚醒 702ms；drain、idempotency、
+  跨組 search 31/31 全正確。報告見 reports/comp-test-report.html，重跑：
+
+```bash
+bash deploy/comp-test/real-test.sh
+```
+
+- **Notify 訂閱語意明記**：同一 worker 可同時訂閱多個 group，每條
+  `(worker_id, group_id)` 是獨立訂閱，互不覆蓋；worker 應對每個可能收到
+  任務的 group 各開一條 Subscribe stream，並對每組 poll
+  （喚醒仍是 hint，保底 poll 不可移除）。
+- 已知限制不變：慢 ingest 需快回 + LB + 監控、rate limit 未阻擋 poll 勿依賴、
+  mTLS/OIDC 後補、private notify/shard 整合暫緩、容量為 VM 趨勢值。

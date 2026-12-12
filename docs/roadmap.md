@@ -52,5 +52,6 @@
 - [x] 第一版穩定後補單元測試（16 個，go test 全過）
 - [x] 對照既有 notify / shard Go 專案（分析完成，整合暫緩，private 程式碼不進公開 repo）
 - [x] 3.21.22 全鏈對照（MVP-0～4 boot jar 重跑全過）→ V1 凍結，見 docs/v1-freeze.md
+- [x] 綜合測試（線性/fork workflow、6 worker instance、併發/retry/worker kill/Notify 故障/drain）全過，修 Notify 多組訂閱 key 碰撞；基準 commit `2121545`、tag `v1.0.1`，見 docs/v1-freeze.md 補遺
 
 **過關條件**：故障情境下其他組照常接單完成；擴組不影響在途 workflow。
