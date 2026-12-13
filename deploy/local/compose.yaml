@@ -1,0 +1,23 @@
+services:
+  mariadb:
+    image: mariadb:10.11
+    environment:
+      MARIADB_ROOT_PASSWORD: comp-root-dev
+    ports:
+      - "127.0.0.1:13308:3306"
+    volumes:
+      - ./init.sql:/docker-entrypoint-initdb.d/01-groups.sql:ro
+    command: ["--innodb-buffer-pool-size=128M", "--max-connections=100", "--max-allowed-packet=64M"]
+  es:
+    image: docker.elastic.co/elasticsearch/elasticsearch:7.17.11
+    environment:
+      discovery.type: single-node
+      xpack.security.enabled: "false"
+      ES_JAVA_OPTS: "-Xms384m -Xmx384m"
+    ports:
+      - "127.0.0.1:19202:9200"
+  redis:
+    image: redis:7.4-alpine
+    ports:
+      - "127.0.0.1:16381:6379"
+    command: ["redis-server", "--appendonly", "yes"]

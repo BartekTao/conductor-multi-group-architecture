@@ -49,6 +49,13 @@ Client / 上游系統
 
 詳見 [docs/development.md](docs/development.md) 與 [docs/architecture.md](docs/architecture.md)。
 
+## macOS 本機執行
+
+Docker Desktop 環境可使用 [本機驗證入口](deploy/local/README.md)：
+安裝 Go 後，執行 `python3 deploy/local/download-runtime.py` 下載專案內的 Java 21
+與 Conductor，再執行 `bash deploy/local/real-test.sh` 跑兩組完整綜合測試。
+測試結束會清理測試服務，結果與日誌留在 `.local/`。
+
 ## 目前狀態
 
 - 架構設計空間已完成（Coordinator + notify 版本）。
