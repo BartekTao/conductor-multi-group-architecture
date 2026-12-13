@@ -1,5 +1,19 @@
+# macOS metadata
+.DS_Store
+._*
+
+# Local configuration (keep shareable examples)
 .env
+.env.*
+!.env.example
+!.env.sample
+!.env.template
 *.local.properties
-deploy/mvp0/ext/*.jar
+
+# Downloaded runtimes, binaries and test output
 .local/
 *.jar
+
+# Python bytecode caches
+__pycache__/
+*.py[cod]
